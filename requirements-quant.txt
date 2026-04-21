@@ -1,0 +1,24 @@
+# mixq-sandbox 内「量化相关」建议依赖：请在本环境中安装，勿用 pip --user。
+#
+# 环境隔离：激活 mixq-sandbox 时会自动设置 PYTHONNOUSERSITE=1（忽略 ~/.local）。
+# 若你重建了该 conda 环境，请重新安装钩子：
+#   conda activate mixq-sandbox
+#   bash conda-env-hooks/install_mixq_quant_isolation.sh
+#
+# CUDA 12.1 + PyTorch 2.4（与 MIXQ/requirements.txt 中 torch 大版本一致）示例：
+#
+#   conda activate mixq-sandbox
+#   pip install -r requirements-quant.txt --index-url https://download.pytorch.org/whl/cu121
+#
+# 若需 CPU 或其它 CUDA 版本，请只改 --index-url，并相应调整下面 torch 版本行。
+
+torch==2.4.0
+torchvision==0.19.0
+torchaudio==2.4.0
+
+# MIXQ / 评测常用（可按需增减）
+datasets==2.14.7
+transformers==4.45.1
+
+# 以下为可选：编译/安装难度大，仅在需要时再装
+# flash_attn==2.5.8

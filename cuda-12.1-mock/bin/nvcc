@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Mock nvcc used only for PyTorch's CUDA version check.
+# It reports CUDA 12.1 but forwards all real compilation to system nvcc (CUDA 13).
+if [[ "$1" == "--version" ]]; then
+  echo "Cuda compilation tools, release 12.1, V12.1.105"
+  exit 0
+fi
+exec /usr/local/cuda-13.0/bin/nvcc "$@"

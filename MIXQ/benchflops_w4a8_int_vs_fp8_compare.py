@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""
+同一次运行内对比两条路线（decode 口径与 benchflops.generate 一致）：
+
+1) W4A8 INT（mixquant）
+   - 量化：basic_quant_mix.py --w_bit 4（通常需 --act_scales）
+   - 本脚本对 INT 侧调用 benchflops.py --model_type mix --bit 4
+
+2) FLOAT 路线（MIXQ FP8 fused：离线 fp8_model.pt + quant_config_fp8.json）
+   - 量化：basic_quant_fp8.py（权重为 FP8 e4m3 主通道 + 可选 FP16 离群）
+   - 与 INT4 权宽不同；仓库内无独立「W4 float 权重」产物，此处 FLOAT 即该 FP8 fused 栈。
+
+INT 子进程传给 benchflops 的 ``--model_path`` 与 ``--quant_file`` 与本脚本的 ``--model_path``、``--int_quant_file`` 一致。
+请勿把 HF 基座与量化目录混用导致 quant_config 与权重来自不同目录（易 OOM 或错栈）。
+
+用法示例（建议在 conda 环境 mixq-sandbox 下执行）：
+  conda activate mixq-sandbox
+  export PYTHONPATH=/path/to/MIXQ
+  python benchflops_w4a8_int_vs_fp8_compare.py \\
+    --model_path <HF> --int_quant_file <w4_mix_quant_dir> --fp8_quant_path <fp8_dir> \\
+    --batch_size 128 --seq_length 128 [--use_scaled_mm]
+
+W8A8 INT 与 FP8 对齐（``--int_bit 8``，量化目录须为 ``w_bit=8`` 的 MIX 产物）：
+  python benchflops_w4a8_int_vs_fp8_compare.py \\
+    --model_path <HF基座> --int_quant_file <quant8_mix_dir> --fp8_quant_path <fp8_dir> \\
+    --int_bit 8 --batch_size 128 --seq_length 128
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gc
+import inspect
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+
+import numpy as np
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from benchflops import generate, prepare_data, warmup
+from mixquant.Cache import MixLibCache
+from mixquant.models.fp8_llama_fuser import fuse_fp8_llama_model
+from mixquant.modules.fp8_fused_norm import apply_torch_compile_fp8_blocks
+from mixquant.modules.fp8_linear import FP8Linear
+from mixquant.utils.module import get_named_linears, set_op_by_name
+
+
+def _mixq_root() -> str:
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _parse_decode_tps(text: str) -> float | None:
+    m = re.search(r"\*\* Speed \(Decode\):\s*([0-9.]+)\s*tokens/second", text)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"Decode tokens/s\s*\|\s*([0-9.]+)\s*", text)
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _parse_vram_gb(text: str) -> float | None:
+    m = re.search(r"\*\* Max Memory \(VRAM\):\s*([0-9.]+)\s*GB", text)
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _run_subpy(script: str, argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+    cmd = [sys.executable, os.path.join(_mixq_root(), script)] + argv
+    p = subprocess.run(cmd, cwd=_mixq_root(), env=env, capture_output=True, text=True)
+    out = (p.stdout or "") + (p.stderr or "")
+    return p.returncode, out
+
+
+# ----- FP8 离线产物加载辅助（仅本脚本使用） -----
+
+
+def report_fp8_path_stats(model: torch.nn.Module) -> None:
+    scaled_total = 0
+    mixlib_total = 0
+    fallback_total = 0
+    layer_count = 0
+    for m in model.modules():
+        if isinstance(m, FP8Linear):
+            layer_count += 1
+            scaled_total += int(m.scaled_mm_hits.item())
+            if hasattr(m, "mixlib_fp8_gemm_hits"):
+                mixlib_total += int(m.mixlib_fp8_gemm_hits.item())
+            fallback_total += int(m.fallback_hits.item())
+    total = scaled_total + fallback_total
+    ratio = (100.0 * fallback_total / total) if total > 0 else 0.0
+    print(
+        f" ** FP8 Path Stats: layers={layer_count}, mixlib_fp8_path_hits={scaled_total}, "
+        f"mixlib_fp8_gemm_hits={mixlib_total}, fallback_hits={fallback_total}, "
+        f"fallback_ratio={ratio:.4f}%"
+    )
+
+
+@torch.no_grad()
+def compact_fp8_main_weights(model: torch.nn.Module) -> None:
+    for m in model.modules():
+        if isinstance(m, FP8Linear):
+            _ = m._main_weight_fp8()
+
+
+@torch.no_grad()
+def apply_fp8_from_map(
+    model: torch.nn.Module,
+    fp_index_map: dict,
+    use_scaled_mm: bool = False,
+) -> None:
+    layers = model.model.layers if hasattr(model.model, "layers") else None
+    if layers is None:
+        raise ValueError("Only decoder-style models with model.layers are supported.")
+    for idx, layer in enumerate(layers):
+        named = get_named_linears(layer)
+        for name, linear in named.items():
+            key = f"{idx}.{name}"
+            fp_idx_list = fp_index_map.get(key, [])
+            fp_idx = torch.tensor(fp_idx_list, device=linear.weight.device, dtype=torch.long) if fp_idx_list else None
+            set_op_by_name(
+                layer,
+                name,
+                FP8Linear.from_linear(
+                    linear,
+                    fp_indices=fp_idx,
+                    use_scaled_mm=use_scaled_mm,
+                ),
+            )
+
+
+def run_fp8_fused_decode_benchmark(
+    *,
+    model_path: str,
+    quant_path: str,
+    batch_size: int,
+    seq_length: int,
+    dataset_path: str,
+    use_scaled_mm: bool,
+    ft_mixlib_norm: bool,
+    no_streamlined_rmsnorm: bool,
+    compile_layers: bool,
+    compile_mode: str,
+    warm_cache_rounds: int,
+) -> tuple[float | None, float | None]:
+    os.environ["BATCH_SIZE"] = str(batch_size)
+    os.environ["WORLD_SIZE"] = "1"
+
+    prof = os.getenv("MIXLIB_FP8_PROFILE", "")
+    if prof and prof != "0":
+        try:
+            import mixlib as _mixlib_prof
+
+            _mixlib_prof.fp8_gemm_profile_reset()
+        except Exception:
+            pass
+
+    # torch 2.4 + transformers 4.57+：加载 .bin 时默认 weights_only=True 会强制要求 torch>=2.6；
+    # 若当前 from_pretrained 支持该参数，则对本地可信权重显式 False。4.45 等旧版无此参数，不能传入（否则会进 **kwargs 落到 LlamaForCausalLM.__init__ 报错）。
+    _fp_kwargs: dict = dict(
+        torch_dtype=torch.float16,
+        low_cpu_mem_usage=True,
+        device_map="cpu",
+        trust_remote_code=True,
+    )
+    try:
+        if "weights_only" in inspect.signature(AutoModelForCausalLM.from_pretrained).parameters:
+            _fp_kwargs["weights_only"] = False
+    except (TypeError, ValueError):
+        pass
+    model = AutoModelForCausalLM.from_pretrained(model_path, **_fp_kwargs)
+    model.eval()
+
+    with open(os.path.join(quant_path, "quant_config_fp8.json"), "r", encoding="utf-8") as f:
+        qcfg = json.load(f)
+    fp_index_map = qcfg.get("fp_index_map", {})
+    apply_fp8_from_map(model, fp_index_map=fp_index_map, use_scaled_mm=use_scaled_mm)
+
+    # 本地离线 fp8_model.pt；旧版 torch 对 weights_only=True 可能拒绝加载，故用 False 以兼容 2.4 等环境。
+    sd = torch.load(os.path.join(quant_path, "fp8_model.pt"), map_location="cpu", weights_only=False)
+    for k in list(sd.keys()):
+        if k.endswith(".weight_main_cache"):
+            sd.pop(k, None)
+    model.load_state_dict(sd, strict=False)
+    del sd
+
+    model = model.to("cuda")
+    cache = MixLibCache(bit=8)
+    fuse_fp8_llama_model(
+        model,
+        cache=cache,
+        streamlined_rmsnorm=not no_streamlined_rmsnorm and not ft_mixlib_norm,
+        ft_mixlib_norm=ft_mixlib_norm,
+    )
+    compact_fp8_main_weights(model)
+    if compile_layers:
+        print(f" -- torch.compile layers (mode={compile_mode})...")
+        apply_torch_compile_fp8_blocks(model, mode=compile_mode)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    if not tokenizer.pad_token_id:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.model_max_length = sys.maxsize
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        print("downloading data......")
+        text = prepare_data(dataset_path)
+        print("done......")
+        tokens = tokenizer(text, truncation=False, return_tensors="pt").input_ids.to("cuda")
+        warmup(model)
+        if warm_cache_rounds > 0:
+            print(f" -- Warming FP8 main GEMM cache ({warm_cache_rounds} rounds)...")
+            with torch.inference_mode():
+                cache.is_prefill = False
+                for i in range(warm_cache_rounds):
+                    batch_start = i * batch_size
+                    inputs = torch.as_tensor(
+                        tokens[:, batch_start : batch_start + batch_size],
+                        device=next(model.parameters()).device,
+                    ).reshape((batch_size, 1))
+                    _ = model(inputs, use_cache=True)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        print(f" -- Generating {seq_length} tokens (same loop as benchflops INT mix)...")
+        gen_times = generate(model, tokens, seq_length, batch_size, cache)
+        device = next(model.parameters()).device
+        memory_used = torch.cuda.max_memory_allocated(device) / (1024**3)
+        memory_pct = memory_used / (torch.cuda.get_device_properties(device).total_memory / (1024**3)) * 100
+        decode_tps = 1.0 / np.median(gen_times) * batch_size
+        print(f" ** Speed (Decode): {decode_tps:.2f} tokens/second")
+        print(f" ** Max Memory (VRAM): {memory_used:.2f} GB ({memory_pct:.2f}%)")
+        report_fp8_path_stats(model)
+        prof = os.getenv("MIXLIB_FP8_PROFILE", "")
+        if prof and prof != "0":
+            try:
+                import mixlib as _mixlib_prof
+
+                snap = _mixlib_prof.fp8_gemm_profile_snapshot().cpu().double()
+                mc, oc, mm, om = [float(snap[i].item()) for i in range(4)]
+                tot = mm + om
+                print(
+                    " ** MIXLIB FP8 GEMM Profile: "
+                    f"main_calls={int(mc)}, outlier_calls={int(oc)}, "
+                    f"main_ms={mm:.2f}, outlier_ms={om:.2f}, "
+                    f"outlier_pct={(100.0 * om / tot) if tot > 0 else 0.0:.2f}%"
+                )
+            except Exception as e:
+                print(f" ** MIXLIB FP8 GEMM Profile: (unavailable) {e}")
+        norm_calls = int(getattr(cache, "ft_fp8_norm_calls", 0))
+        extract_hits = int(getattr(cache, "ft_fp8_extract_hits", 0))
+        fallback_hits = int(getattr(cache, "ft_fp8_fallback_hits", 0))
+        extract_errs = int(getattr(cache, "ft_fp8_extract_errors", 0))
+        if norm_calls > 0 or extract_hits > 0 or fallback_hits > 0 or extract_errs > 0:
+            ratio = (100.0 * extract_hits / norm_calls) if norm_calls > 0 else 0.0
+            print(
+                " ** FT FP8 Norm Stats: "
+                f"norm_calls={norm_calls}, extract_hits={extract_hits}, "
+                f"fallback_hits={fallback_hits}, extract_errors={extract_errs}, "
+                f"extract_ratio={ratio:.2f}%"
+            )
+
+    printed = buf.getvalue()
+    print(printed, end="")
+    # Keep this script stable for iterative A/B runs.
+    del tokens
+    del tokenizer
+    del cache
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return _parse_decode_tps(printed), _parse_vram_gb(printed)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="W4/W8 INT mix vs MIXQ FP8 fused 同口径 decode 对比")
+    p.add_argument("--model_path", type=str, required=True)
+    p.add_argument(
+        "--int_bit",
+        type=int,
+        default=4,
+        choices=(4, 8),
+        help="INT 侧 benchflops.py --bit，须与 MIX 量化产物的 w_bit 一致（W8A8 对齐用 8）",
+    )
+    p.add_argument(
+        "--int_quant_file",
+        type=str,
+        required=True,
+        help="MIX 量化输出目录（benchflops.py --quant_file），w_bit 与 --int_bit 一致",
+    )
+    p.add_argument("--fp8_quant_path", type=str, required=True, help="FP8 产物目录")
+    p.add_argument("--batch_size", type=int, default=128)
+    p.add_argument("--seq_length", type=int, default=128)
+    p.add_argument("--dataset_path", type=str, default="wikitext")
+    p.add_argument("--safetensors", action="store_true")
+    p.add_argument("--use_scaled_mm", action="store_true")
+    p.add_argument("--ft_mixlib_norm", action="store_true")
+    p.add_argument("--no_streamlined_rmsnorm", action="store_true")
+    p.add_argument("--compile_layers", action="store_true")
+    p.add_argument("--compile_mode", type=str, default="reduce-overhead")
+    p.add_argument(
+        "--fp8_warm_cache_rounds",
+        type=int,
+        default=8,
+        help="FP8 计时前先跑若干个单 token 回合，预热主 GEMM 的 desc/algo cache。",
+    )
+    p.add_argument("--int_only", action="store_true")
+    p.add_argument("--fp8_only", action="store_true")
+    p.add_argument(
+        "--cuda_alloc_expandable",
+        action="store_true",
+        help="设置 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True，降低长流程显存碎片影响。",
+    )
+
+    args = p.parse_args()
+    if args.int_only and args.fp8_only:
+        p.error("不能同时指定 --int_only 与 --fp8_only")
+
+    env = os.environ.copy()
+    env["BATCH_SIZE"] = str(args.batch_size)
+    env["WORLD_SIZE"] = "1"
+    if args.cuda_alloc_expandable:
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+    results: dict[str, tuple[float | None, float | None, int]] = {}
+
+    int_result_key = f"INT_W{args.int_bit}A8_mix"
+
+    if not args.fp8_only:
+        int_argv = [
+            "--model_path",
+            args.model_path,
+            "--quant_file",
+            args.int_quant_file,
+            "--model_type",
+            "mix",
+            "--batch_size",
+            str(args.batch_size),
+            "--seq_length",
+            str(args.seq_length),
+            "--dataset_path",
+            args.dataset_path,
+            "--bit",
+            str(args.int_bit),
+        ]
+        if args.safetensors:
+            int_argv.append("--safetensors")
+        print(f"============= W{args.int_bit}A8 INT (mix, benchflops.py --bit {args.int_bit}) =============")
+        rc, out = _run_subpy("benchflops.py", int_argv, env)
+        print(out)
+        results[int_result_key] = (_parse_decode_tps(out), _parse_vram_gb(out), rc)
+        if rc != 0:
+            print(f"[compare] INT 子进程退出码 {rc}", file=sys.stderr)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if not args.int_only:
+        print("============= FLOAT / FP8 fused (MIXQ offline artifacts) =============")
+        try:
+            tps, vram = run_fp8_fused_decode_benchmark(
+                model_path=args.model_path,
+                quant_path=args.fp8_quant_path,
+                batch_size=args.batch_size,
+                seq_length=args.seq_length,
+                dataset_path=args.dataset_path,
+                use_scaled_mm=args.use_scaled_mm,
+                ft_mixlib_norm=args.ft_mixlib_norm,
+                no_streamlined_rmsnorm=args.no_streamlined_rmsnorm,
+                compile_layers=args.compile_layers,
+                compile_mode=args.compile_mode,
+                warm_cache_rounds=max(args.fp8_warm_cache_rounds, 0),
+            )
+            results["FP8_fused"] = (tps, vram, 0)
+        except Exception as e:
+            print(f"[compare] FP8 路径异常: {e}", file=sys.stderr)
+            results["FP8_fused"] = (None, None, 1)
+
+    print("\n============= 汇总 =============")
+    print(
+        f"model_path={args.model_path}\n"
+        f"batch_size={args.batch_size} seq_length={args.seq_length} dataset={args.dataset_path}\n"
+        f"INT: W{args.int_bit}A8 (--bit {args.int_bit}); FLOAT: MIXQ FP8 fused（见脚本顶部说明）"
+    )
+    for name, (tps, vram, rc) in results.items():
+        tps_s = f"{tps:.2f}" if tps is not None else "N/A"
+        vram_s = f"{vram:.2f}" if vram is not None else "N/A"
+        print(f"  [{name}] decode_tok/s={tps_s}  peak_VRAM_GB={vram_s}  exit={rc}")
+
+    if int_result_key in results and "FP8_fused" in results:
+        ti, vi, rci = results[int_result_key]
+        tf, vf, rcf = results["FP8_fused"]
+        if ti and tf and ti > 0 and rci == 0 and rcf == 0:
+            print(f"  [比值] FP8/INT decode 吞吐 = {tf / ti:.4f}x")
+        if vi is not None and vf is not None and rci == 0 and rcf == 0:
+            print(f"  [差值] FP8 - INT 峰值显存 = {vf - vi:+.2f} GB")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+# Model / checkpoints / quant artifacts
+*.pt
+*.bin
+*.safetensors
+data/
+output/
+# Caches
+.cache/
+*.log
