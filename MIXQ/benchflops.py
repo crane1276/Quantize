@@ -1,6 +1,7 @@
 
 import os
 import sys
+from contextlib import contextmanager
 
 
 os.environ["WORLD_SIZE"] = "1"
@@ -16,6 +17,18 @@ from torch.cuda import OutOfMemoryError
 torch.manual_seed(0)
 
 from mixquant.Cache import MixLibCache
+
+
+@contextmanager
+def _nvtx_range(name: str):
+    if torch.cuda.is_available():
+        torch.cuda.nvtx.range_push(name)
+        try:
+            yield
+        finally:
+            torch.cuda.nvtx.range_pop()
+    else:
+        yield
 def warmup(model):
     warm_up = torch.randn((4096,4096)).to(next(model.parameters()).device)
     torch.mm(warm_up,warm_up)
@@ -93,11 +106,12 @@ def generate(model, tokens, n_generate, batch_size, cache):
         
 
 
-        for i in range(10):
-            batch_start = i * batch_size
-            inputs = torch.as_tensor(tokens[:, batch_start:batch_start+batch_size], device=next(model.parameters()).device)
-            inputs = inputs.reshape((batch_size,1,))
-            out = model(inputs,use_cache=True)
+        with _nvtx_range("warmup_single_token"):
+            for i in range(10):
+                batch_start = i * batch_size
+                inputs = torch.as_tensor(tokens[:, batch_start:batch_start+batch_size], device=next(model.parameters()).device)
+                inputs = inputs.reshape((batch_size,1,))
+                out = model(inputs,use_cache=True)
 
             
 
@@ -109,23 +123,24 @@ def generate(model, tokens, n_generate, batch_size, cache):
         # out = model(inputs,use_cache=True)
         # token = out[0][:, -1].max(1)[1].unsqueeze(1)
 
-        for i in range(n_generate):
-            batch_start = i * batch_size
-            torch.cuda.synchronize()
-            
+        with _nvtx_range("decode_loop"):
+            for i in range(n_generate):
+                batch_start = i * batch_size
+                torch.cuda.synchronize()
+                
 
-            # decode tokens
-            cache.is_prefill = False
-            inputs = torch.as_tensor(tokens[:, batch_start:batch_start+batch_size], device=next(model.parameters()).device)
-            inputs = inputs.reshape((batch_size,1,))
-            start = time.time()
-            
+                # decode tokens
+                cache.is_prefill = False
+                inputs = torch.as_tensor(tokens[:, batch_start:batch_start+batch_size], device=next(model.parameters()).device)
+                inputs = inputs.reshape((batch_size,1,))
+                start = time.time()
+                
 
-            out = model(inputs,use_cache=True)
-            torch.cuda.synchronize()            
+                out = model(inputs,use_cache=True)
+                torch.cuda.synchronize()            
 
 
-            generate_time.append(time.time() - start)
+                generate_time.append(time.time() - start)
 
 
     print("--- generate time ---")

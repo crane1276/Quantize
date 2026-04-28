@@ -64,9 +64,12 @@ def quantize_model_fp8(
     quant_cfg = {
         "version": "FP8",
         "format": "e4m3fn",
-        "act_scales_path": str(act_scales_path),
-        "fp_features": str(fp_features),
-        "use_scaled_mm": str(use_scaled_mm),
-        "replaced_linears": str(replaced),
+        "checkpoint_layout": "compact_fp8_main_v1",
+        "act_scales_path": str(act_scales_path) if act_scales_path is not None else "",
+        "fp_features": int(fp_features),
+        "use_scaled_mm": bool(use_scaled_mm),
+        "replaced_linears": int(replaced),
+        # Align with from_quantized pipeline conventions.
+        "w_bit": 8,
     }
     return quant_cfg, fp_index_map

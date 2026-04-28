@@ -9,7 +9,16 @@ from mixquant.modules.fp8_linear import FP8Linear
 
 def _dense_fp16_from_fp8linear(m: FP8Linear) -> torch.Tensor:
     """Reconstruct full fp16 weight [out, in] from FP8Linear buffers."""
-    w = (m.weight_fp8.float() * m.weight_scale).to(torch.float16)
+    if m.weight_fp8_main.numel() > 0:
+        out_features = m.weight_fp8_main.shape[0]
+        w = torch.zeros(
+            (out_features, m.in_features),
+            device=m.weight_fp8_main.device,
+            dtype=torch.float16,
+        )
+        w[:, m.int_indices] = (m.weight_fp8_main.float() * m.weight_scale).to(torch.float16)
+    else:
+        w = (m.weight_fp8.float() * m.weight_scale).to(torch.float16)
     if m.fp_features_num > 0:
         w = w.clone()
         w[:, m.fp_indices] = m.fp_weight.to(w.dtype)

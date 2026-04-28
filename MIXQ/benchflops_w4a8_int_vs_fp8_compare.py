@@ -41,14 +41,21 @@ import sys
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from benchflops import generate, prepare_data, warmup
 from mixquant.Cache import MixLibCache
+from mixquant import AutoForCausalLM as MixAutoForCausalLM
 from mixquant.models.fp8_llama_fuser import fuse_fp8_llama_model
 from mixquant.modules.fp8_fused_norm import apply_torch_compile_fp8_blocks
 from mixquant.modules.fp8_linear import FP8Linear
 from mixquant.utils.module import get_named_linears, set_op_by_name
+
+
+class _NoopCache:
+    def __init__(self):
+        self.is_prefill = False
 
 
 def _mixq_root() -> str:
@@ -136,6 +143,216 @@ def apply_fp8_from_map(
             )
 
 
+class NativeFP8Linear(torch.nn.Module):
+    """FP8 baseline path without mixlib/fuser.
+
+    Main channels use torch._scaled_mm when available; outlier channels stay in fp16.
+    """
+
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.fp_features_num = 0
+        self.register_buffer("weight_fp8", torch.empty(0, dtype=torch.float8_e4m3fn))
+        self.register_buffer("weight_scale", torch.ones(1, dtype=torch.float32))
+        self.register_buffer("int_indices", torch.arange(in_features, dtype=torch.long))
+        self.register_buffer("fp_indices", torch.tensor([], dtype=torch.long))
+        self.register_buffer("fp_weight", torch.empty(0, dtype=torch.float16))
+        self.register_buffer("scaled_mm_hits", torch.zeros(1, dtype=torch.long))
+        self.register_buffer("fallback_hits", torch.zeros(1, dtype=torch.long))
+        if bias:
+            self.register_buffer("bias", torch.zeros(out_features, dtype=torch.float16))
+        else:
+            self.bias = None
+
+    @classmethod
+    def from_linear(cls, linear: torch.nn.Linear, fp_indices: torch.Tensor | None = None):
+        mod = cls(linear.in_features, linear.out_features, linear.bias is not None).to(linear.weight.device)
+        full_idx = torch.arange(linear.in_features, device=linear.weight.device)
+        if fp_indices is None:
+            fp_indices = torch.tensor([], device=linear.weight.device, dtype=full_idx.dtype)
+        else:
+            fp_indices = fp_indices.to(device=linear.weight.device, dtype=full_idx.dtype)
+        int_indices = full_idx[~torch.isin(full_idx, fp_indices)]
+        mod.int_indices = int_indices
+        mod.fp_indices = fp_indices
+        mod.fp_features_num = int(fp_indices.numel())
+        if mod.fp_features_num > 0:
+            mod.fp_weight = linear.weight.data[:, fp_indices].to(torch.float16).contiguous()
+        w_main = linear.weight.data[:, int_indices].float().contiguous()
+        max_abs = torch.max(torch.abs(w_main)).clamp_min(1e-8)
+        scale = max_abs / 448.0
+        mod.weight_fp8 = (w_main / scale).to(torch.float8_e4m3fn).contiguous()
+        mod.weight_scale.copy_(scale.reshape(1).float())
+        if linear.bias is not None:
+            mod.bias.copy_(linear.bias.data.to(torch.float16))
+        return mod
+
+    @classmethod
+    def from_fp8linear(cls, src: FP8Linear):
+        mod = cls(src.in_features, src.out_features, src.bias is not None).to(src.weight_scale.device)
+        mod.weight_scale.copy_(src.weight_scale.detach().to(torch.float32))
+        if src.weight_fp8_main.numel() > 0:
+            mod.int_indices = src.int_indices.detach()
+            mod.fp_indices = src.fp_indices.detach()
+            mod.fp_features_num = int(src.fp_features_num)
+            mod.weight_fp8 = src.weight_fp8_main.detach()
+            if mod.fp_features_num > 0:
+                mod.fp_weight = src.fp_weight.detach()
+        else:
+            mod.weight_fp8 = src.weight_fp8.detach()
+            mod.int_indices = torch.arange(src.in_features, device=mod.weight_fp8.device, dtype=torch.long)
+            mod.fp_indices = torch.tensor([], device=mod.weight_fp8.device, dtype=torch.long)
+            mod.fp_features_num = 0
+        if src.bias is not None:
+            mod.bias.copy_(src.bias.detach().to(torch.float16))
+        return mod
+
+    def _main_inputs(self, x2: torch.Tensor) -> torch.Tensor:
+        if self.fp_features_num <= 0:
+            return x2
+        return torch.index_select(x2, dim=1, index=self.int_indices)
+
+    def _fp_inputs(self, x2: torch.Tensor) -> torch.Tensor | None:
+        if self.fp_features_num <= 0:
+            return None
+        return torch.index_select(x2, dim=1, index=self.fp_indices)
+
+    def _native_fp8_main_gemm(self, x_main: torch.Tensor) -> torch.Tensor:
+        x_scale = (torch.max(torch.abs(x_main)).float().clamp_min(1e-8) / 448.0).reshape(1)
+        x_fp8 = (x_main / x_scale).to(torch.float8_e4m3fn)
+        try:
+            out = torch._scaled_mm(
+                x_fp8,
+                self.weight_fp8.t(),
+                scale_a=x_scale,
+                scale_b=self.weight_scale.reshape(1),
+                out_dtype=torch.float16,
+            )
+            self.scaled_mm_hits.add_(1)
+            if isinstance(out, tuple):
+                return out[0]
+            return out
+        except Exception:
+            self.fallback_hits.add_(1)
+            w = (self.weight_fp8.float() * self.weight_scale).to(torch.float16)
+            return F.linear(x_main, w.to(x_main.dtype), None)
+
+    def forward(self, x: torch.Tensor):
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1]) if x.dim() > 2 else x
+        x_main = self._main_inputs(x2)
+        out2 = self._native_fp8_main_gemm(x_main)
+        if self.fp_features_num > 0:
+            x_fp = self._fp_inputs(x2)
+            out2 = torch.addmm(out2, x_fp, self.fp_weight.t().contiguous().to(x_fp.dtype), beta=1.0, alpha=1.0)
+        if self.bias is not None:
+            out2 = out2 + self.bias
+        return out2.reshape(*shape[:-1], self.out_features) if x.dim() > 2 else out2
+
+
+@torch.no_grad()
+def apply_native_fp8_from_map(model: torch.nn.Module, fp_index_map: dict | None = None) -> None:
+    layers = model.model.layers if hasattr(model.model, "layers") else None
+    if layers is None:
+        raise ValueError("Only decoder-style models with model.layers are supported.")
+    _ = fp_index_map
+    for idx, layer in enumerate(layers):
+        named = get_named_linears(layer)
+        for name, linear in named.items():
+            set_op_by_name(layer, name, NativeFP8Linear.from_linear(linear, fp_indices=None))
+
+
+def report_native_fp8_stats(model: torch.nn.Module) -> None:
+    mm_hits = 0
+    fb_hits = 0
+    layers = 0
+    for m in model.modules():
+        if isinstance(m, NativeFP8Linear):
+            layers += 1
+            mm_hits += int(m.scaled_mm_hits.item())
+            fb_hits += int(m.fallback_hits.item())
+    total = mm_hits + fb_hits
+    ratio = (100.0 * fb_hits / total) if total > 0 else 0.0
+    print(
+        f" ** Native FP8 Path Stats: layers={layers}, scaled_mm_hits={mm_hits}, "
+        f"fallback_hits={fb_hits}, fallback_ratio={ratio:.4f}%"
+    )
+
+
+@torch.no_grad()
+def convert_fp8_modules_to_native(model: torch.nn.Module) -> None:
+    layers = model.model.layers if hasattr(model.model, "layers") else None
+    if layers is None:
+        raise ValueError("Only decoder-style models with model.layers are supported.")
+    for layer in layers:
+        named = dict(layer.named_modules())
+        for name, module in named.items():
+            if isinstance(module, FP8Linear):
+                set_op_by_name(layer, name, NativeFP8Linear.from_fp8linear(module))
+
+
+def run_native_fp8_decode_benchmark(
+    *,
+    model_path: str,
+    quant_path: str,
+    batch_size: int,
+    seq_length: int,
+    dataset_path: str,
+) -> tuple[float | None, float | None]:
+    os.environ["BATCH_SIZE"] = str(batch_size)
+    os.environ["WORLD_SIZE"] = "1"
+
+    # Unified loading path first, then swap FP8Linear -> NativeFP8Linear.
+    mix_model = MixAutoForCausalLM.from_quantized(
+        quant_path,
+        trust_remote_code=True,
+        fuse_layers=False,
+        batch_size=batch_size,
+        safetensors=False,
+        mix=True,
+        cache=MixLibCache(bit=8),
+    )
+    model = mix_model.model
+    convert_fp8_modules_to_native(model)
+    if next(model.parameters()).device.type != "cuda":
+        model = model.to("cuda")
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(quant_path if os.path.isdir(quant_path) else model_path, trust_remote_code=True)
+    if not tokenizer.pad_token_id:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.model_max_length = sys.maxsize
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        print("downloading data......")
+        text = prepare_data(dataset_path)
+        print("done......")
+        tokens = tokenizer(text, truncation=False, return_tensors="pt").input_ids.to("cuda")
+        warmup(model)
+        torch.cuda.reset_peak_memory_stats()
+        print(f" -- Generating {seq_length} tokens (native fp8 baseline)...")
+        gen_times = generate(model, tokens, seq_length, batch_size, _NoopCache())
+        device = next(model.parameters()).device
+        memory_used = torch.cuda.max_memory_allocated(device) / (1024**3)
+        memory_pct = memory_used / (torch.cuda.get_device_properties(device).total_memory / (1024**3)) * 100
+        decode_tps = 1.0 / np.median(gen_times) * batch_size
+        print(f" ** Speed (Decode): {decode_tps:.2f} tokens/second")
+        print(f" ** Max Memory (VRAM): {memory_used:.2f} GB ({memory_pct:.2f}%)")
+        report_native_fp8_stats(model)
+
+    printed = buf.getvalue()
+    print(printed, end="")
+    del tokens
+    del tokenizer
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return _parse_decode_tps(printed), _parse_vram_gb(printed)
+
+
 def run_fp8_fused_decode_benchmark(
     *,
     model_path: str,
@@ -162,49 +379,34 @@ def run_fp8_fused_decode_benchmark(
         except Exception:
             pass
 
-    # torch 2.4 + transformers 4.57+：加载 .bin 时默认 weights_only=True 会强制要求 torch>=2.6；
-    # 若当前 from_pretrained 支持该参数，则对本地可信权重显式 False。4.45 等旧版无此参数，不能传入（否则会进 **kwargs 落到 LlamaForCausalLM.__init__ 报错）。
-    _fp_kwargs: dict = dict(
-        torch_dtype=torch.float16,
-        low_cpu_mem_usage=True,
-        device_map="cpu",
-        trust_remote_code=True,
-    )
-    try:
-        if "weights_only" in inspect.signature(AutoModelForCausalLM.from_pretrained).parameters:
-            _fp_kwargs["weights_only"] = False
-    except (TypeError, ValueError):
-        pass
-    model = AutoModelForCausalLM.from_pretrained(model_path, **_fp_kwargs)
-    model.eval()
-
-    with open(os.path.join(quant_path, "quant_config_fp8.json"), "r", encoding="utf-8") as f:
+    # Unified path: FP8 now goes through the same from_quantized entrypoint as INT.
+    # Keep use_scaled_mm runtime override for A/B by patching quant config before load.
+    qcfg_path = os.path.join(quant_path, "quant_config.json")
+    if not os.path.isfile(qcfg_path):
+        qcfg_path = os.path.join(quant_path, "quant_config_fp8.json")
+    with open(qcfg_path, "r", encoding="utf-8") as f:
         qcfg = json.load(f)
-    fp_index_map = qcfg.get("fp_index_map", {})
-    apply_fp8_from_map(model, fp_index_map=fp_index_map, use_scaled_mm=use_scaled_mm)
+    qcfg["use_scaled_mm"] = bool(use_scaled_mm)
+    with open(os.path.join(quant_path, "quant_config.json"), "w", encoding="utf-8") as f:
+        json.dump(qcfg, f, indent=2)
 
-    # 本地离线 fp8_model.pt；旧版 torch 对 weights_only=True 可能拒绝加载，故用 False 以兼容 2.4 等环境。
-    sd = torch.load(os.path.join(quant_path, "fp8_model.pt"), map_location="cpu", weights_only=False)
-    for k in list(sd.keys()):
-        if k.endswith(".weight_main_cache"):
-            sd.pop(k, None)
-    model.load_state_dict(sd, strict=False)
-    del sd
-
-    model = model.to("cuda")
     cache = MixLibCache(bit=8)
-    fuse_fp8_llama_model(
-        model,
+    mix_model = MixAutoForCausalLM.from_quantized(
+        quant_path,
+        trust_remote_code=True,
+        fuse_layers=True,
+        batch_size=batch_size,
+        safetensors=False,
+        mix=True,
         cache=cache,
-        streamlined_rmsnorm=not no_streamlined_rmsnorm and not ft_mixlib_norm,
-        ft_mixlib_norm=ft_mixlib_norm,
     )
-    compact_fp8_main_weights(model)
+    model = mix_model.model
+    model.eval()
     if compile_layers:
         print(f" -- torch.compile layers (mode={compile_mode})...")
         apply_torch_compile_fp8_blocks(model, mode=compile_mode)
 
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(quant_path if os.path.isdir(quant_path) else model_path, trust_remote_code=True)
     if not tokenizer.pad_token_id:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     tokenizer.model_max_length = sys.maxsize
@@ -315,6 +517,7 @@ def main() -> None:
     )
     p.add_argument("--int_only", action="store_true")
     p.add_argument("--fp8_only", action="store_true")
+    p.add_argument("--run_native_fp8", action="store_true", help="额外运行不含 mixlib/fuser 的 Native FP8 基线")
     p.add_argument(
         "--cuda_alloc_expandable",
         action="store_true",
@@ -385,6 +588,21 @@ def main() -> None:
         except Exception as e:
             print(f"[compare] FP8 路径异常: {e}", file=sys.stderr)
             results["FP8_fused"] = (None, None, 1)
+
+    if args.run_native_fp8 and not args.int_only:
+        print("============= Native FP8 baseline (no mixlib/fuser) =============")
+        try:
+            tps, vram = run_native_fp8_decode_benchmark(
+                model_path=args.model_path,
+                quant_path=args.fp8_quant_path,
+                batch_size=args.batch_size,
+                seq_length=args.seq_length,
+                dataset_path=args.dataset_path,
+            )
+            results["FP8_native"] = (tps, vram, 0)
+        except Exception as e:
+            print(f"[compare] Native FP8 路径异常: {e}", file=sys.stderr)
+            results["FP8_native"] = (None, None, 1)
 
     print("\n============= 汇总 =============")
     print(

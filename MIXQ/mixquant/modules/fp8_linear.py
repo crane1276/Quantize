@@ -33,7 +33,9 @@ class FP8Linear(nn.Module):
         self.fp_features_num = 0
         self.int_features_num = in_features
         self.use_scaled_mm = use_scaled_mm
-        self.register_buffer("weight_fp8", torch.empty(out_features, in_features, dtype=torch.float8_e4m3fn))
+        # Keep only compact FP8 main weights at runtime/checkpoint.
+        # `weight_fp8` is retained as an optional legacy-compat buffer.
+        self.register_buffer("weight_fp8", torch.empty(0, dtype=torch.float8_e4m3fn))
         self.register_buffer("weight_fp8_main", torch.empty(0, dtype=torch.float8_e4m3fn))
         self.register_buffer("weight_scale", torch.ones(1, dtype=torch.float32))
         self.register_buffer("int_indices", torch.arange(in_features, dtype=torch.long))
@@ -46,7 +48,9 @@ class FP8Linear(nn.Module):
         self.register_buffer("fp_weight_t", torch.empty(0, dtype=torch.float16))
         self.register_buffer("_empty_fp16_vec", torch.empty(0, dtype=torch.float16))
         self.register_buffer("_empty_fp16_mat", torch.empty(0, 0, dtype=torch.float16))
-        self.enable_stats = os.getenv("MIXQ_FP8_STATS", "0") == "1"
+        # Keep stats enabled by default so benchmark output is informative.
+        # Set MIXQ_FP8_STATS=0 to disable if needed.
+        self.enable_stats = os.getenv("MIXQ_FP8_STATS", "1") != "0"
         self._mixlib_fp8_fn = None
         self._mixlib_fp8_fused_fn = None
         if bias:
@@ -94,17 +98,11 @@ class FP8Linear(nn.Module):
 
         w_main = linear.weight.data[:, int_indices].float().contiguous().to(dev)
         w_fp8, scale = cls._quantize_to_fp8(w_main)
-        w_full = torch.zeros(
-            (linear.out_features, linear.in_features),
-            dtype=torch.float16,
-            device=dev,
-        )
-        w_full[:, int_indices] = w_fp8.float().to(torch.float16)
-        mod.weight_fp8.copy_(w_full.to(torch.float8_e4m3fn))
         mod.weight_fp8_main = w_fp8.contiguous()
+        mod.weight_fp8 = torch.empty(0, device=dev, dtype=torch.float8_e4m3fn)
         mod.weight_scale.copy_(scale.reshape(1).to(dev))
-        if not use_scaled_mm:
-            mod.weight_main_cache = (mod.weight_fp8_main.float() * mod.weight_scale).to(torch.float16).contiguous()
+        # Do not materialize fp16 main-weight cache at build/load time; it doubles VRAM.
+        # Fallback path can reconstruct on demand in forward().
 
         if linear.bias is not None:
             mod.bias.copy_(linear.bias.data.to(torch.float16).to(dev))
@@ -185,7 +183,11 @@ class FP8Linear(nn.Module):
 
     def _main_weight_fp8(self) -> torch.Tensor:
         if self.weight_fp8_main.numel() == 0:
-            self.weight_fp8_main = self.weight_fp8[:, self.int_indices].contiguous()
+            # Backward compatibility for old checkpoints that stored full FP8 tensor.
+            if self.weight_fp8.dim() == 2 and self.weight_fp8.numel() > 0:
+                self.weight_fp8_main = self.weight_fp8[:, self.int_indices].contiguous()
+            else:
+                return self.weight_fp8_main
         # Runtime path only needs compact main weight; drop full tensor to save VRAM.
         if self.weight_fp8.numel() != 0:
             self.weight_fp8 = torch.empty(0, device=self.weight_scale.device, dtype=torch.float8_e4m3fn)

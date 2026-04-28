@@ -22,6 +22,10 @@ except ImportError:  # pragma: no cover
         """
         return {weights_name: state_dict}, None
 from mixquant.modules.linear import   MixLinear_GEMM
+from mixquant.modules.fp8_linear import FP8Linear
+from mixquant.modules.fp8_mix_linear import MixLinear_FP8
+from mixquant.Cache import MixLibCache
+from mixquant.models.fp8_llama_fuser import fuse_fp8_llama_model
 
  
 
@@ -189,7 +193,66 @@ class BaseForCausalLM(nn.Module):
         with init_empty_weights():
             model = AutoModelForCausalLM.from_config(config=config, torch_dtype=torch_dtype, trust_remote_code=trust_remote_code)
         
-  
+        if self.quant_config["version"] == "FP8":
+            # FP8 follows the same from_quantized entrypoint as INT:
+            # build empty graph -> replace linear modules -> load offline fp8 checkpoint.
+            self._load_fp8_quantized_modules(self, model, self.quant_config)
+            model.tie_weights()
+            # Keep single-GPU default consistent with benchmark expectations.
+            if max_memory is None and offload_folder is None:
+                device_map = {"": "cuda"} if fuse_layers else {"": "cpu"}
+            else:
+                device_map = infer_auto_device_map(
+                    model,
+                    no_split_module_classes=[self.layer_type],
+                    max_memory=max_memory,
+                    dtype=torch_dtype,
+                )
+            print(device_map)
+            fp8_ckpt = model_weights_path if os.path.isfile(model_weights_path) else os.path.join(model_weights_path, "fp8_model.pt")
+            compact_layout = str(self.quant_config.get("checkpoint_layout", "")).startswith("compact_fp8_main")
+            if compact_layout:
+                load_checkpoint_in_model(
+                    model,
+                    checkpoint=fp8_ckpt,
+                    device_map=device_map,
+                    offload_folder=offload_folder,
+                    dtype=torch_dtype,
+                )
+            else:
+                # Legacy fallback path for old FP8 artifacts with redundant full tensors.
+                sd = torch.load(fp8_ckpt, map_location="cpu", weights_only=False)
+                has_compact_main = any(k.endswith(".weight_fp8_main") for k in sd.keys())
+                if has_compact_main:
+                    for k in list(sd.keys()):
+                        if (
+                            k.endswith(".weight_main_cache")
+                            or k.endswith(".weight_fp8")
+                            or k.endswith(".fp_weight_t")
+                        ):
+                            sd.pop(k, None)
+                model.load_state_dict(sd, strict=False, assign=True)
+                del sd
+            self._compact_fp8_runtime_weights(model)
+
+            if fuse_layers and model_type == "llama":
+                fp8_cache = cache if cache is not None else MixLibCache(bit=8)
+                use_scaled_mm = self._as_bool(self.quant_config.get("use_scaled_mm", True))
+                fuse_fp8_llama_model(
+                    model,
+                    cache=fp8_cache,
+                    streamlined_rmsnorm=True,
+                    ft_mixlib_norm=(not use_scaled_mm),
+                )
+
+            from accelerate import dispatch_model
+            model = dispatch_model(
+                model,
+                device_map=device_map,
+                offload_dir=offload_folder
+            )
+            return self(model, model_type, is_quantized=is_quantized, quant_config=quant_config)
+
         if mix is True:
             if self.quant_config["version"] == "QUIK":
                 print("-------------quik----------")
@@ -259,7 +322,7 @@ class BaseForCausalLM(nn.Module):
         else:
             model_weights_path = model_path
 
-        # [STEP 2] quant_config.json：权重与基座分目录时（bench: model_path=HF 基座, quant_file=量化输出），
+        # [STEP 2] quant_config.json/quant_config_fp8.json：权重与基座分目录时（bench: model_path=HF 基座, quant_file=量化输出），
         # 必须能从量化目录读到 w_bit；否则 w_bit=0 会导致 MixLinear_GEMM 不注册 q_weight，fuse 失败。
         quant_config = None
         _candidates = []
@@ -275,9 +338,15 @@ class BaseForCausalLM(nn.Module):
                 continue
             _seen.add(root)
             qcp = os.path.join(root, "quant_config.json")
+            qcp_fp8 = os.path.join(root, "quant_config_fp8.json")
             if os.path.isfile(qcp):
                 with open(qcp, "r", encoding="utf-8") as file:
                     quant_config = json.loads(file.read())
+                break
+            if os.path.isfile(qcp_fp8):
+                with open(qcp_fp8, "r", encoding="utf-8") as file:
+                    quant_config = json.loads(file.read())
+                quant_config["version"] = "FP8"
                 break
         if quant_config is None:
             print("use oneline quant methods")
@@ -295,6 +364,96 @@ class BaseForCausalLM(nn.Module):
         
         print(config)
         return model_weights_path, config, quant_config
+
+    def _load_fp8_quantized_modules(self, model, quant_config):
+        layers = self.get_model_layers(model)
+        use_scaled_mm = self._as_bool(quant_config.get("use_scaled_mm", True))
+        fp_index_map = quant_config.get("fp_index_map", {})
+        compact_layout = str(quant_config.get("checkpoint_layout", "")).startswith("compact_fp8_main")
+
+        for i in tqdm(range(len(layers)), desc="Replacing FP8 layers..."):
+            layer = layers[i]
+            named_linears = get_named_linears(layer)
+            for name, module in named_linears.items():
+                q_linear = MixLinear_FP8(
+                    module.in_features,
+                    module.out_features,
+                    module.bias is not None,
+                    dev="cpu",
+                    bit=8,
+                    weight_only=False,
+                    cache=None,
+                    fp_features_num=int(quant_config.get("fp_features", 256)),
+                    name=f"{i}.{name}",
+                    use_scaled_mm=use_scaled_mm,
+                )
+                if compact_layout:
+                    q_linear.weight_fp8 = torch.empty(0, dtype=torch.float8_e4m3fn)
+                    q_linear.weight_main_cache = torch.empty(0, dtype=torch.float16)
+                else:
+                    # Legacy compatibility for old FP8 checkpoints.
+                    q_linear.weight_fp8 = torch.empty(
+                        module.out_features, module.in_features, dtype=torch.float8_e4m3fn
+                    )
+                    q_linear.weight_main_cache = torch.empty(
+                        module.out_features, module.in_features, dtype=torch.float16
+                    )
+                key = f"{i}.{name}"
+                fp_idx_list = fp_index_map.get(key, [])
+                if fp_idx_list:
+                    fp_idx = torch.tensor(fp_idx_list, dtype=torch.long)
+                    full_idx = torch.arange(module.in_features, dtype=torch.long)
+                    int_idx = full_idx[~torch.isin(full_idx, fp_idx)]
+                    q_linear.fp_indices = fp_idx
+                    q_linear.int_indices = int_idx
+                    q_linear.fp_features_num = int(fp_idx.numel())
+                    q_linear.int_features_num = int(int_idx.numel())
+                    q_linear.weight_fp8_main = torch.empty(
+                        module.out_features, q_linear.int_features_num, dtype=torch.float8_e4m3fn
+                    )
+                    q_linear.fp_weight = torch.empty(
+                        module.out_features, q_linear.fp_features_num, dtype=torch.float16
+                    )
+                    q_linear.fp_weight_t = torch.empty(
+                        q_linear.fp_features_num, module.out_features, dtype=torch.float16
+                    )
+                else:
+                    q_linear.fp_indices = torch.tensor([], dtype=torch.long)
+                    q_linear.int_indices = torch.arange(module.in_features, dtype=torch.long)
+                    q_linear.fp_features_num = 0
+                    q_linear.int_features_num = module.in_features
+                    q_linear.weight_fp8_main = torch.empty(
+                        module.out_features, module.in_features, dtype=torch.float8_e4m3fn
+                    )
+                set_op_by_name(layer, name, q_linear)
+
+    @staticmethod
+    def _as_bool(v):
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
+    @staticmethod
+    @torch.no_grad()
+    def _compact_fp8_runtime_weights(model):
+        # Convert legacy full FP8 tensors to compact runtime form immediately after load.
+        # This reduces peak VRAM and aligns FP8 runtime storage closer to INT path behavior.
+        for m in model.modules():
+            if not isinstance(m, FP8Linear):
+                continue
+            if m.weight_fp8_main.numel() == 0 and m.weight_fp8.numel() > 0:
+                if m.int_indices.numel() > 0:
+                    m.weight_fp8_main = m.weight_fp8[:, m.int_indices].contiguous()
+                else:
+                    m.weight_fp8_main = m.weight_fp8.contiguous()
+            if m.weight_fp8.numel() > 0:
+                m.weight_fp8 = torch.empty(0, device=m.weight_scale.device, dtype=torch.float8_e4m3fn)
+            if m.weight_main_cache.numel() > 0:
+                m.weight_main_cache = torch.empty(0, device=m.weight_scale.device, dtype=torch.float16)
+            if m.fp_weight_t.numel() > 0:
+                m.fp_weight_t = torch.empty(0, device=m.weight_scale.device, dtype=torch.float16)
 
 
 

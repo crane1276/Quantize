@@ -9,6 +9,19 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from mixquant.quantize.fp8_quant import quantize_model_fp8
 
 
+def _compact_fp8_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        if (
+            k.endswith(".weight_fp8")
+            or k.endswith(".weight_main_cache")
+            or k.endswith(".fp_weight_t")
+        ):
+            continue
+        out[k] = v
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser("FP8 quantization parallel entry")
     parser.add_argument("--model_path", type=str, required=True)
@@ -39,10 +52,16 @@ def main():
         exclude_names=exclude,
         use_scaled_mm=args.use_scaled_mm,
     )
-    torch.save(model.state_dict(), os.path.join(args.quant_file, "fp8_model.pt"))
+    compact_sd = _compact_fp8_state_dict(model.state_dict())
+    torch.save(compact_sd, os.path.join(args.quant_file, "fp8_model.pt"))
     model.config.save_pretrained(args.quant_file)
     tokenizer.save_pretrained(args.quant_file)
     qcfg["fp_index_map"] = fp_index_map
+    qcfg["checkpoint_layout"] = "compact_fp8_main_v1"
+    # Unified schema: keep generic quant_config.json for from_quantized,
+    # while preserving legacy quant_config_fp8.json for compatibility.
+    with open(os.path.join(args.quant_file, "quant_config.json"), "w", encoding="utf-8") as f:
+        json.dump(qcfg, f, indent=2)
     with open(os.path.join(args.quant_file, "quant_config_fp8.json"), "w", encoding="utf-8") as f:
         json.dump(qcfg, f, indent=2)
     print(f'FP8 model saved at "{args.quant_file}"')
