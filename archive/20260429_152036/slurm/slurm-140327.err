@@ -1,0 +1,124 @@
+Replacing mixed layers...:   0%|          | 0/32 [00:00<?, ?it/s]Replacing mixed layers...:   9%|▉         | 3/32 [00:00<00:01, 23.98it/s]Replacing mixed layers...:  19%|█▉        | 6/32 [00:00<00:01, 24.19it/s]Replacing mixed layers...:  28%|██▊       | 9/32 [00:00<00:00, 24.19it/s]Replacing mixed layers...:  38%|███▊      | 12/32 [00:00<00:00, 24.23it/s]Replacing mixed layers...:  47%|████▋     | 15/32 [00:00<00:00, 24.27it/s]Replacing mixed layers...:  56%|█████▋    | 18/32 [00:00<00:00, 24.28it/s]Replacing mixed layers...:  66%|██████▌   | 21/32 [00:00<00:00, 24.27it/s]Replacing mixed layers...:  75%|███████▌  | 24/32 [00:00<00:00, 24.22it/s]Replacing mixed layers...:  84%|████████▍ | 27/32 [00:01<00:00, 24.24it/s]Replacing mixed layers...:  94%|█████████▍| 30/32 [00:01<00:00, 24.22it/s]Replacing mixed layers...: 100%|██████████| 32/32 [00:01<00:00, 24.22it/s]
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/accelerate/utils/modeling.py:1589: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  return torch.load(checkpoint_file, map_location=torch.device("cpu"))
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.layernorm_forward_cuda_extract_outliers. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+AUTOTUNE bmm(1x64x1, 1x1x1)
+  triton_bmm_1 0.0050 ms 100.0%
+  triton_bmm_2 0.0050 ms 100.0%
+  triton_bmm_4 0.0051 ms 98.7%
+  triton_bmm_0 0.0051 ms 98.1%
+  triton_bmm_5 0.0052 ms 97.5%
+  triton_bmm_3 0.0052 ms 96.9%
+  triton_bmm_6 0.0052 ms 96.9%
+  bmm 0.0083 ms 60.9%
+SingleProcess AUTOTUNE benchmarking takes 2.8461 seconds and 0.8784 seconds precompiling
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.gemm. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.dequantizeInt8. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin flash_attn_2_cuda.PyCapsule.fwd. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.FindRowScale. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.dequantizeInt8Silu. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.ExtractOutliersAndSetToZeros. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+AUTOTUNE mm(8x4, 4x4096)
+  triton_mm_8 0.0054 ms 100.0%
+  triton_mm_10 0.0054 ms 100.0%
+  triton_mm_7 0.0055 ms 98.3%
+  triton_mm_9 0.0055 ms 98.3%
+  triton_mm_16 0.0055 ms 98.3%
+  triton_mm_11 0.0055 ms 97.7%
+  triton_mm_12 0.0055 ms 97.7%
+  triton_mm_14 0.0055 ms 97.7%
+  triton_mm_17 0.0055 ms 97.7%
+  triton_mm_13 0.0056 ms 96.6%
+SingleProcess AUTOTUNE benchmarking takes 1.5167 seconds and 0.8713 seconds precompiling
+AUTOTUNE mm(8x1, 1x11008)
+  mm 0.0057 ms 100.0%
+  triton_mm_19 0.0058 ms 97.8%
+  triton_mm_21 0.0058 ms 97.8%
+  triton_mm_23 0.0058 ms 97.8%
+  triton_mm_20 0.0059 ms 96.7%
+  triton_mm_22 0.0059 ms 96.7%
+  triton_mm_27 0.0059 ms 96.7%
+  triton_mm_28 0.0059 ms 96.7%
+  triton_mm_24 0.0060 ms 95.2%
+  triton_mm_25 0.0060 ms 94.7%
+SingleProcess AUTOTUNE benchmarking takes 1.5490 seconds and 0.8834 seconds precompiling
+AUTOTUNE mm(8x1, 1x11008)
+  triton_mm_32 0.0056 ms 100.0%
+  triton_mm_35 0.0056 ms 100.0%
+  triton_mm_40 0.0056 ms 100.0%
+  mm 0.0056 ms 99.4%
+  triton_mm_36 0.0056 ms 99.4%
+  triton_mm_37 0.0057 ms 98.9%
+  triton_mm_39 0.0057 ms 98.9%
+  triton_mm_31 0.0057 ms 98.3%
+  triton_mm_34 0.0057 ms 98.3%
+  triton_mm_33 0.0057 ms 97.8%
+SingleProcess AUTOTUNE benchmarking takes 3.0957 seconds and 0.0000 seconds precompiling
+AUTOTUNE mm(8x2, 2x4096)
+  triton_mm_43 0.0056 ms 100.0%
+  triton_mm_44 0.0058 ms 97.8%
+  triton_mm_48 0.0058 ms 97.8%
+  triton_mm_45 0.0058 ms 97.2%
+  triton_mm_46 0.0058 ms 97.2%
+  triton_mm_47 0.0058 ms 97.2%
+  triton_mm_52 0.0058 ms 97.2%
+  mm 0.0059 ms 95.7%
+  triton_mm_54 0.0060 ms 93.1%
+  triton_mm_50 0.0061 ms 92.1%
+SingleProcess AUTOTUNE benchmarking takes 1.5103 seconds and 1.1715 seconds precompiling
+AUTOTUNE mm(8x2, 2x11008)
+  triton_mm_58 0.0058 ms 100.0%
+  triton_mm_64 0.0059 ms 99.5%
+  triton_mm_55 0.0059 ms 98.4%
+  triton_mm_56 0.0059 ms 98.4%
+  triton_mm_57 0.0060 ms 97.8%
+  triton_mm_59 0.0060 ms 97.8%
+  triton_mm_60 0.0060 ms 97.8%
+  triton_mm_63 0.0060 ms 97.3%
+  triton_mm_65 0.0060 ms 97.3%
+  triton_mm_61 0.0060 ms 96.3%
+SingleProcess AUTOTUNE benchmarking takes 1.4768 seconds and 0.9189 seconds precompiling
+AUTOTUNE mm(8x5, 5x4096)
+  triton_mm_70 0.0057 ms 100.0%
+  triton_mm_67 0.0059 ms 97.8%
+  triton_mm_68 0.0059 ms 97.8%
+  triton_mm_69 0.0060 ms 95.2%
+  triton_mm_71 0.0060 ms 95.2%
+  triton_mm_72 0.0060 ms 94.7%
+  triton_mm_76 0.0060 ms 94.7%
+  triton_mm_74 0.0061 ms 93.7%
+  triton_mm_78 0.0061 ms 93.7%
+  triton_mm_73 0.0061 ms 93.2%
+SingleProcess AUTOTUNE benchmarking takes 1.5118 seconds and 0.0002 seconds precompiling
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/torch/_dynamo/variables/functions.py:663: UserWarning: Graph break due to unsupported builtin mixlib.PyCapsule.layernorm_forward_cuda. This function is either a Python builtin (e.g. _warnings.warn) or a third-party C/C++ Python extension (perhaps created with pybind). If it is a Python builtin, please file an issue on GitHub so the PyTorch team can add support for it and see the next case for a workaround. If it is a third-party C/C++ Python extension, please either wrap it into a PyTorch-understood custom operator (see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html for more details) or, if it is traceable, use torch.compiler.allow_in_graph.
+  torch._dynamo.utils.warn_once(msg)
+AUTOTUNE mm(8x4096, 4096x32000)
+  triton_mm_86 0.0883 ms 100.0%
+  triton_mm_90 0.0890 ms 99.3%
+  triton_mm_83 0.0910 ms 97.0%
+  triton_mm_91 0.0912 ms 96.8%
+  triton_mm_87 0.0915 ms 96.5%
+  triton_mm_95 0.0952 ms 92.7%
+  triton_mm_80 0.1050 ms 84.1%
+  triton_mm_92 0.1054 ms 83.8%
+  triton_mm_88 0.1121 ms 78.8%
+  triton_mm_93 0.1179 ms 74.9%
+SingleProcess AUTOTUNE benchmarking takes 2.3573 seconds and 1.5101 seconds precompiling
+W0429 14:10:48.656000 140399122030336 torch/_dynamo/convert_frame.py:762] [13/9] torch._dynamo hit config.cache_size_limit (8)
+W0429 14:10:48.656000 140399122030336 torch/_dynamo/convert_frame.py:762] [13/9]    function: 'forward' (/home/liht/Quantize/MIXQ/mixquant/modules/linear.py:164)
+W0429 14:10:48.656000 140399122030336 torch/_dynamo/convert_frame.py:762] [13/9]    last reason: ___check_obj_id(L['self'], 140382651783040)                 
+W0429 14:10:48.656000 140399122030336 torch/_dynamo/convert_frame.py:762] [13/9] To log all recompilation reasons, use TORCH_LOGS="recompiles".
+W0429 14:10:48.656000 140399122030336 torch/_dynamo/convert_frame.py:762] [13/9] To diagnose recompilation issues, see https://pytorch.org/docs/main/torch.compiler_troubleshooting.html.
+Replacing mixed layers...:   0%|          | 0/32 [00:00<?, ?it/s]Replacing mixed layers...:   3%|▎         | 1/32 [00:00<00:12,  2.54it/s]Replacing mixed layers...:   6%|▋         | 2/32 [00:00<00:09,  3.01it/s]Replacing mixed layers...:   9%|▉         | 3/32 [00:00<00:08,  3.28it/s]Replacing mixed layers...:  12%|█▎        | 4/32 [00:01<00:08,  3.39it/s]Replacing mixed layers...:  16%|█▌        | 5/32 [00:01<00:07,  3.47it/s]Replacing mixed layers...:  19%|█▉        | 6/32 [00:01<00:07,  3.50it/s]Replacing mixed layers...:  22%|██▏       | 7/32 [00:02<00:07,  3.55it/s]Replacing mixed layers...:  25%|██▌       | 8/32 [00:02<00:06,  3.58it/s]Replacing mixed layers...:  28%|██▊       | 9/32 [00:02<00:06,  3.59it/s]Replacing mixed layers...:  31%|███▏      | 10/32 [00:02<00:06,  3.57it/s]Replacing mixed layers...:  34%|███▍      | 11/32 [00:03<00:05,  3.61it/s]Replacing mixed layers...:  38%|███▊      | 12/32 [00:03<00:05,  3.59it/s]Replacing mixed layers...:  41%|████      | 13/32 [00:03<00:05,  3.61it/s]Replacing mixed layers...:  44%|████▍     | 14/32 [00:04<00:04,  3.60it/s]Replacing mixed layers...:  47%|████▋     | 15/32 [00:04<00:04,  3.49it/s]Replacing mixed layers...:  50%|█████     | 16/32 [00:04<00:04,  3.49it/s]Replacing mixed layers...:  53%|█████▎    | 17/32 [00:04<00:04,  3.51it/s]Replacing mixed layers...:  56%|█████▋    | 18/32 [00:05<00:03,  3.52it/s]Replacing mixed layers...:  59%|█████▉    | 19/32 [00:05<00:03,  3.58it/s]Replacing mixed layers...:  62%|██████▎   | 20/32 [00:05<00:03,  3.58it/s]Replacing mixed layers...:  66%|██████▌   | 21/32 [00:05<00:03,  3.59it/s]Replacing mixed layers...:  69%|██████▉   | 22/32 [00:06<00:02,  3.60it/s]Replacing mixed layers...:  72%|███████▏  | 23/32 [00:06<00:02,  3.59it/s]Replacing mixed layers...:  75%|███████▌  | 24/32 [00:06<00:02,  3.61it/s]Replacing mixed layers...:  78%|███████▊  | 25/32 [00:07<00:01,  3.56it/s]Replacing mixed layers...:  81%|████████▏ | 26/32 [00:07<00:01,  3.56it/s]Replacing mixed layers...:  84%|████████▍ | 27/32 [00:07<00:01,  3.58it/s]Replacing mixed layers...:  88%|████████▊ | 28/32 [00:07<00:01,  3.57it/s]Replacing mixed layers...:  91%|█████████ | 29/32 [00:08<00:00,  3.59it/s]Replacing mixed layers...:  94%|█████████▍| 30/32 [00:08<00:00,  3.58it/s]Replacing mixed layers...:  97%|█████████▋| 31/32 [00:08<00:00,  3.58it/s]Replacing mixed layers...: 100%|██████████| 32/32 [00:09<00:00,  3.59it/s]Replacing mixed layers...: 100%|██████████| 32/32 [00:09<00:00,  3.53it/s]
+/home/liht/.venvs/mixq/lib/python3.10/site-packages/accelerate/utils/modeling.py:1589: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  return torch.load(checkpoint_file, map_location=torch.device("cpu"))
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards:  50%|█████     | 1/2 [00:00<00:00,  1.53it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.67it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.65it/s]
+Starting from v4.46, the `logits` model output will have the same type as the model (except at train time, where it will always be FP32)
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards:  50%|█████     | 1/2 [00:00<00:00,  1.48it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.49it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:01<00:00,  1.49it/s]

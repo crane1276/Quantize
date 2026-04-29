@@ -12,3 +12,9 @@ output/
 # Caches
 .cache/
 *.log
+
+# Experiment artifacts
+runs/
+archive/*/runs/
+archive/*/runs/**
+*.whl

@@ -1,0 +1,3 @@
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:00<00:00, 14.63it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:00<00:00, 14.61it/s]
+Starting from v4.46, the `logits` model output will have the same type as the model (except at train time, where it will always be FP32)
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:00<00:00, 16.87it/s]Loading checkpoint shards: 100%|██████████| 2/2 [00:00<00:00, 16.84it/s]

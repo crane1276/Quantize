@@ -1,0 +1,48 @@
+LlamaConfig {
+  "_name_or_path": "/data/nfs3/Llama-2-7b-hf",
+  "architectures": [
+    "LlamaForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 11008,
+  "max_new_tokens": 64,
+  "max_position_embeddings": 4096,
+  "mlp_bias": false,
+  "model_type": "llama",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 32,
+  "num_key_value_heads": 32,
+  "pretraining_tp": 1,
+  "rms_norm_eps": 1e-05,
+  "rope_scaling": null,
+  "rope_theta": 10000.0,
+  "tie_word_embeddings": false,
+  "torch_dtype": "float16",
+  "transformers_version": "4.45.1",
+  "use_cache": true,
+  "vocab_size": 32000
+}
+
+-------------mix----------
+OrderedDict([('', 0)])
+Failed to load mega kernels, please check your PyTorch version: No module named 'torch.distributed._symmetric_memory'
+Failed to load mega kernels, please check your PyTorch version: name 'dist' is not defined
+{"model_path": "/data/nfs3/Llama-2-7b-hf", "int8_path": "/home/liht/Quantize/runs/fp8_int8_deepgemm_140189/mix_int8", "fp8_path": "/home/liht/Quantize/runs/fp8_int8_deepgemm_140189/mix_fp8", "batch_size": 8, "seq_len": 64, "backend": "deepgemm", "int8_tps": 347.89818453275825, "int8_median_s": 0.0229952335357666, "fp8_tps": 128.1505675308208, "fp8_median_s": 0.06242656707763672, "int8_vs_fp8_speedup": 2.714761169115284}
+Collecting data...
+Generating '/tmp/nsys-report-bbcb.qdstrm'
+[1/1] [0%                          ] existing_quant.nsys-rep[1/1] [0%                          ] existing_quant.nsys-rep[1/1] [5%                          ] existing_quant.nsys-rep[1/1] [5%                          ] existing_quant.nsys-rep[1/1] [5%                          ] existing_quant.nsys-rep[1/1] [7%                          ] existing_quant.nsys-rep[1/1] [8%                          ] existing_quant.nsys-rep[1/1] [9%                          ] existing_quant.nsys-rep[1/1] [11%                         ] existing_quant.nsys-rep[1/1] [12%                         ] existing_quant.nsys-rep[1/1] [13%                         ] existing_quant.nsys-rep[1/1] [=15%                        ] existing_quant.nsys-rep[1/1] [=16%                        ] existing_quant.nsys-rep[1/1] [=17%                        ] existing_quant.nsys-rep[1/1] [==18%                       ] existing_quant.nsys-rep[1/1] [==20%                       ] existing_quant.nsys-rep[1/1] [==21%                       ] existing_quant.nsys-rep[1/1] [===22%                      ] existing_quant.nsys-rep[1/1] [===24%                      ] existing_quant.nsys-rep[1/1] [====25%                     ] existing_quant.nsys-rep[1/1] [====26%                     ] existing_quant.nsys-rep[1/1] [====28%                     ] existing_quant.nsys-rep[1/1] [=====29%                    ] existing_quant.nsys-rep[1/1] [=====31%                    ] existing_quant.nsys-rep[1/1] [=====32%                    ] existing_quant.nsys-rep[1/1] [======33%                   ] existing_quant.nsys-rep[1/1] [======35%                   ] existing_quant.nsys-rep[1/1] [=======36%                  ] existing_quant.nsys-rep[1/1] [=======38%                  ] existing_quant.nsys-rep[1/1] [=======39%                  ] existing_quant.nsys-rep[1/1] [========40%                 ] existing_quant.nsys-rep[1/1] [========42%                 ] existing_quant.nsys-rep[1/1] [=========43%                ] existing_quant.nsys-rep[1/1] [=========45%                ] existing_quant.nsys-rep[1/1] [=========46%                ] existing_quant.nsys-rep[1/1] [==========47%               ] existing_quant.nsys-rep[1/1] [==========49%               ] existing_quant.nsys-rep[1/1] [===========50%              ] existing_quant.nsys-rep[1/1] [===========52%              ] existing_quant.nsys-rep[1/1] [===========53%              ] existing_quant.nsys-rep[1/1] [============54%             ] existing_quant.nsys-rep[1/1] [============56%             ] existing_quant.nsys-rep[1/1] [============57%             ] existing_quant.nsys-rep[1/1] [=============58%            ] existing_quant.nsys-rep[1/1] [=============60%            ] existing_quant.nsys-rep[1/1] [==============61%           ] existing_quant.nsys-rep[1/1] [==============63%           ] existing_quant.nsys-rep[1/1] [==============64%           ] existing_quant.nsys-rep[1/1] [===============65%          ] existing_quant.nsys-rep[1/1] [===============67%          ] existing_quant.nsys-rep[1/1] [================68%         ] existing_quant.nsys-rep[1/1] [================70%         ] existing_quant.nsys-rep[1/1] [================71%         ] existing_quant.nsys-rep[1/1] [=================72%        ] existing_quant.nsys-rep[1/1] [=================74%        ] existing_quant.nsys-rep[1/1] [==================75%       ] existing_quant.nsys-rep[1/1] [========================100%] existing_quant.nsys-rep[1/1] [========================100%] existing_quant.nsys-rep
+Generated:
+	/home/liht/Quantize/runs/nsys_existing_140205/existing_quant.nsys-rep
+Generating SQLite file /home/liht/Quantize/runs/nsys_existing_140205/existing_quant.sqlite from /home/liht/Quantize/runs/nsys_existing_140205/existing_quant.nsys-rep
+Processing [/home/liht/Quantize/runs/nsys_existing_140205/existing_quant.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/cuda_api_sum.py] to [/home/liht/Quantize/runs/nsys_existing_140205/existing_quant_cuda_api_sum.csv]... PROCESSED
+
+Processing [/home/liht/Quantize/runs/nsys_existing_140205/existing_quant.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/cuda_gpu_kern_sum.py] to [/home/liht/Quantize/runs/nsys_existing_140205/existing_quant_cuda_gpu_kern_sum.csv]... PROCESSED
+
+[done] /home/liht/Quantize/runs/nsys_existing_140205

@@ -1,0 +1,84 @@
+LlamaConfig {
+  "_name_or_path": "/data/nfs3/Llama-2-7b-hf",
+  "architectures": [
+    "LlamaForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 11008,
+  "max_new_tokens": 96,
+  "max_position_embeddings": 4096,
+  "mlp_bias": false,
+  "model_type": "llama",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 32,
+  "num_key_value_heads": 32,
+  "pretraining_tp": 1,
+  "rms_norm_eps": 1e-05,
+  "rope_scaling": null,
+  "rope_theta": 10000.0,
+  "tie_word_embeddings": false,
+  "torch_dtype": "float16",
+  "transformers_version": "4.45.1",
+  "use_cache": true,
+  "vocab_size": 32000
+}
+
+-------------mix----------
+OrderedDict([('', 0)])
+LlamaConfig {
+  "_name_or_path": "/data/nfs3/Llama-2-7b-hf",
+  "architectures": [
+    "LlamaForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 4096,
+  "initializer_range": 0.02,
+  "intermediate_size": 11008,
+  "max_new_tokens": 96,
+  "max_position_embeddings": 4096,
+  "mlp_bias": false,
+  "model_type": "llama",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 32,
+  "num_key_value_heads": 32,
+  "pretraining_tp": 1,
+  "rms_norm_eps": 1e-05,
+  "rope_scaling": null,
+  "rope_theta": 10000.0,
+  "tie_word_embeddings": false,
+  "torch_dtype": "float16",
+  "transformers_version": "4.45.1",
+  "use_cache": true,
+  "vocab_size": 32000
+}
+
+-------------mix----------
+OrderedDict([('', 0)])
+Failed to load mega kernels, please check your PyTorch version: No module named 'torch.distributed._symmetric_memory'
+Failed to load mega kernels, please check your PyTorch version: name 'dist' is not defined
+{"model_path": "/data/nfs3/Llama-2-7b-hf", "int8_path": "/home/liht/Quantize/runs/fp8_int8_deepgemm_140189/mix_int8", "fp8_path": "/home/liht/Quantize/runs/fp8_int8_deepgemm_140189/mix_fp8", "batch_size": 8, "seq_len": 96, "backend": "deepgemm", "compile_fp8": true, "compile_int8": true, "compile_mode": "max-autotune-no-cudagraphs", "int8_eager_tps": 226.96450216450216, "int8_eager_median_s": 0.035247802734375, "int8_graph_tps": 921.4706431592244, "int8_graph_median_s": 0.008681774139404297, "int8_graph_error": null, "int8_graph_vs_eager": 4.05997693194925, "fp8_eager_tps": 86.89998886376762, "fp8_eager_median_s": 0.09205985069274902, "fp8_graph_tps": 1138.0170256062404, "fp8_graph_median_s": 0.00702977180480957, "fp8_graph_error": null, "fp8_graph_vs_eager": 13.095709682889604, "int8_vs_fp8_eager_speedup": 2.6117897727272728, "int8_vs_fp8_graph_speedup": 0.8097160432800571}
+Collecting data...
+Generating '/tmp/nsys-report-5525.qdstrm'
+[1/1] [0%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [0%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [5%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [5%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [6%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [7%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [6%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [7%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [8%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [8%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [8%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [10%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [10%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [10%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [8%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [7%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [6%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [5%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [6%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [7%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [8%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [9%                          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [10%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [11%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [12%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [13%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [14%                         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=15%                        ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=16%                        ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=17%                        ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==18%                       ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==19%                       ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==20%                       ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==21%                       ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===22%                      ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===23%                      ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===24%                      ] int8_fp8_graph_compile_both.nsys-rep[1/1] [====25%                     ] int8_fp8_graph_compile_both.nsys-rep[1/1] [====26%                     ] int8_fp8_graph_compile_both.nsys-rep[1/1] [====27%                     ] int8_fp8_graph_compile_both.nsys-rep[1/1] [====28%                     ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=====29%                    ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=====30%                    ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=====31%                    ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=====32%                    ] int8_fp8_graph_compile_both.nsys-rep[1/1] [======33%                   ] int8_fp8_graph_compile_both.nsys-rep[1/1] [======34%                   ] int8_fp8_graph_compile_both.nsys-rep[1/1] [======35%                   ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=======36%                  ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=======37%                  ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=======38%                  ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=======39%                  ] int8_fp8_graph_compile_both.nsys-rep[1/1] [========40%                 ] int8_fp8_graph_compile_both.nsys-rep[1/1] [========41%                 ] int8_fp8_graph_compile_both.nsys-rep[1/1] [========42%                 ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=========43%                ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=========44%                ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=========45%                ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=========46%                ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==========47%               ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==========48%               ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==========49%               ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===========50%              ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===========51%              ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===========52%              ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===========53%              ] int8_fp8_graph_compile_both.nsys-rep[1/1] [============54%             ] int8_fp8_graph_compile_both.nsys-rep[1/1] [============55%             ] int8_fp8_graph_compile_both.nsys-rep[1/1] [============56%             ] int8_fp8_graph_compile_both.nsys-rep[1/1] [============57%             ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=============58%            ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=============59%            ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=============60%            ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==============61%           ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==============62%           ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==============63%           ] int8_fp8_graph_compile_both.nsys-rep[1/1] [==============64%           ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===============65%          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===============66%          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [===============67%          ] int8_fp8_graph_compile_both.nsys-rep[1/1] [================68%         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [================69%         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [================70%         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [================71%         ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=================72%        ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=================73%        ] int8_fp8_graph_compile_both.nsys-rep[1/1] [=================74%        ] int8_fp8_graph_compile_both.nsys-rep[1/1] [========================100%] int8_fp8_graph_compile_both.nsys-rep[1/1] [========================100%] int8_fp8_graph_compile_both.nsys-rep
+Generated:
+	/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both.nsys-rep
+Generating SQLite file /home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both.sqlite from /home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both.nsys-rep
+Processing [/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/cuda_api_sum.py] to [/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both_cuda_api_sum.csv]... PROCESSED
+
+Processing [/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/cuda_gpu_kern_sum.py] to [/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both_cuda_gpu_kern_sum.csv]... PROCESSED
+
+Processing [/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both.sqlite] with [/opt/nvidia/nsight-systems/2025.5.2/host-linux-x64/reports/nvtx_sum.py] to [/home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329/int8_fp8_graph_compile_both_nvtx_sum.csv]... PROCESSED
+
+[done] /home/liht/Quantize/runs/nsys_int8_fp8_graph_compile_both_140329

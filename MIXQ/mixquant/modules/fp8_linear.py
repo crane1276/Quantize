@@ -4,6 +4,9 @@ import torch
 import torch.nn as nn
 
 _MIXLIB_MOD = None
+_DEEP_GEMM_MOD = None
+_DEEP_GEMM_PER_TOKEN_CAST = None
+_DEEP_GEMM_PER_BLOCK_CAST = None
 
 
 def _mixlib_mod():
@@ -11,6 +14,17 @@ def _mixlib_mod():
     if _MIXLIB_MOD is None:
         _MIXLIB_MOD = importlib.import_module("mixlib")
     return _MIXLIB_MOD
+
+
+def _deep_gemm_objs():
+    global _DEEP_GEMM_MOD, _DEEP_GEMM_PER_TOKEN_CAST, _DEEP_GEMM_PER_BLOCK_CAST
+    if _DEEP_GEMM_MOD is None:
+        _DEEP_GEMM_MOD = importlib.import_module("deep_gemm")
+    if _DEEP_GEMM_PER_TOKEN_CAST is None or _DEEP_GEMM_PER_BLOCK_CAST is None:
+        utils = importlib.import_module("deep_gemm.utils")
+        _DEEP_GEMM_PER_TOKEN_CAST = getattr(utils, "per_token_cast_to_fp8")
+        _DEEP_GEMM_PER_BLOCK_CAST = getattr(utils, "per_block_cast_to_fp8")
+    return _DEEP_GEMM_MOD, _DEEP_GEMM_PER_TOKEN_CAST, _DEEP_GEMM_PER_BLOCK_CAST
 
 
 class FP8Linear(nn.Module):
@@ -33,9 +47,12 @@ class FP8Linear(nn.Module):
         self.fp_features_num = 0
         self.int_features_num = in_features
         self.use_scaled_mm = use_scaled_mm
+        self.fp8_backend = os.getenv("MIXQ_FP8_BACKEND", "mixlib").strip().lower()
         self.register_buffer("weight_fp8", torch.empty(out_features, in_features, dtype=torch.float8_e4m3fn))
         self.register_buffer("weight_fp8_main", torch.empty(0, dtype=torch.float8_e4m3fn))
         self.register_buffer("weight_scale", torch.ones(1, dtype=torch.float32))
+        self.register_buffer("dg_weight_fp8", torch.empty(0, dtype=torch.float8_e4m3fn))
+        self.register_buffer("dg_weight_sf", torch.empty(0, dtype=torch.float32))
         self.register_buffer("int_indices", torch.arange(in_features, dtype=torch.long))
         self.register_buffer("fp_indices", torch.tensor([], dtype=torch.long))
         self.register_buffer("scaled_mm_hits", torch.zeros(1, dtype=torch.long))
@@ -103,6 +120,15 @@ class FP8Linear(nn.Module):
         mod.weight_fp8.copy_(w_full.to(torch.float8_e4m3fn))
         mod.weight_fp8_main = w_fp8.contiguous()
         mod.weight_scale.copy_(scale.reshape(1).to(dev))
+        if mod.fp8_backend == "deepgemm":
+            try:
+                _, _, per_block_cast_to_fp8 = _deep_gemm_objs()
+                dg_w_fp8, dg_w_sf = per_block_cast_to_fp8(w_main.to(torch.bfloat16), use_ue8m0=False, gran_k=128)
+                mod.dg_weight_fp8 = dg_w_fp8.contiguous()
+                mod.dg_weight_sf = dg_w_sf.contiguous()
+            except Exception:
+                # Keep runtime functional by falling back to mixlib path.
+                mod.fp8_backend = "mixlib"
         if not use_scaled_mm:
             mod.weight_main_cache = (mod.weight_fp8_main.float() * mod.weight_scale).to(torch.float16).contiguous()
 
@@ -191,6 +217,27 @@ class FP8Linear(nn.Module):
             self.weight_fp8 = torch.empty(0, device=self.weight_scale.device, dtype=torch.float8_e4m3fn)
         return self.weight_fp8_main
 
+    def _deepgemm_main_gemm_fused(self, x_main: torch.Tensor, x_fp: torch.Tensor | None) -> torch.Tensor:
+        deep_gemm, per_token_cast_to_fp8, _ = _deep_gemm_objs()
+        x_fp8, x_sf = per_token_cast_to_fp8(x_main.to(torch.bfloat16), use_ue8m0=False, gran_k=128)
+        out = torch.empty((x_main.shape[0], self.out_features), device=x_main.device, dtype=torch.bfloat16)
+        deep_gemm.fp8_gemm_nt(
+            (x_fp8, x_sf),
+            (self.dg_weight_fp8, self.dg_weight_sf),
+            out,
+            c=None,
+            disable_ue8m0_cast=True,
+        )
+        out = out.to(torch.float16)
+        if x_fp is not None and x_fp.numel() > 0:
+            fp_w_t = self.fp_weight_t if self.fp_weight_t.numel() > 0 else self.fp_weight.t().contiguous()
+            self.fp_weight_t = fp_w_t
+            fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp.dtype else fp_w_t.to(x_fp.dtype)
+            out = torch.addmm(out, x_fp, fp_w_for_x, beta=1.0, alpha=1.0)
+        if self.bias is not None:
+            out = out + self.bias
+        return out
+
     def _select_main_inputs(self, x2: torch.Tensor) -> torch.Tensor:
         if self.fp_features_num <= 0:
             return x2
@@ -222,16 +269,24 @@ class FP8Linear(nn.Module):
         if use_scaled_path:
             if self.enable_stats:
                 self.scaled_mm_hits.add_(1)
-            if ft_pack is not None:
-                pass
+            if self.fp8_backend == "deepgemm":
+                if ft_pack is None:
+                    x_main = self._select_main_inputs(x2)
+                out2 = self._deepgemm_main_gemm_fused(
+                    x_main,
+                    x_fp if self.fp_features_num > 0 else None,
+                )
             else:
-                x_scale = (torch.max(torch.abs(x_main)).float().clamp_min(1e-8) / 448.0)
-                x_fp8 = (x_main / x_scale).to(torch.float8_e4m3fn)
-            out2 = self._mixlib_fp8_main_gemm_fused(
-                x_fp8,
-                x_scale,
-                x_fp if self.fp_features_num > 0 else None,
-            )
+                if ft_pack is not None:
+                    pass
+                else:
+                    x_scale = (torch.max(torch.abs(x_main)).float().clamp_min(1e-8) / 448.0)
+                    x_fp8 = (x_main / x_scale).to(torch.float8_e4m3fn)
+                out2 = self._mixlib_fp8_main_gemm_fused(
+                    x_fp8,
+                    x_scale,
+                    x_fp if self.fp_features_num > 0 else None,
+                )
             if self.enable_stats:
                 self.mixlib_fp8_gemm_hits.add_(1)
         else:

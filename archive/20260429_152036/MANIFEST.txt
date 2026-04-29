@@ -1,0 +1,20 @@
+archive_root=archive/20260429_152036
+top_tmp:
+mixq_tmp:
+slurm_count:
+20
+runs_dirs:
+  archive/20260429_152036/runs
+  archive/20260429_152036/runs/all_runs
+  archive/20260429_152036/runs/all_runs/fp8_int8_deepgemm_140189
+  archive/20260429_152036/runs/all_runs/fp8_int8_deepgemm_140189/mix_int8
+  archive/20260429_152036/runs/all_runs/fp8_int8_deepgemm_140189/mix_fp8
+  archive/20260429_152036/runs/all_runs/nsys_existing_140205
+  archive/20260429_152036/runs/all_runs/nsys_fp8_decode_graph_140219
+  archive/20260429_152036/runs/all_runs/nsys_int8_fp8_graph_fair_140258
+  archive/20260429_152036/runs/all_runs/nsys_int8_fp8_graph_fair_140269
+  archive/20260429_152036/runs/all_runs/nsys_int8_fp8_graph_compile_140310
+  archive/20260429_152036/runs/all_runs/nsys_int8_compile_only_140327
+  archive/20260429_152036/runs/all_runs/nsys_int8_fp8_graph_compile_both_140329
+  archive/20260429_152036/runs/all_runs/check_graph_numeric_140341
+  archive/20260429_152036/runs/all_runs/check_int8_nan_140347
