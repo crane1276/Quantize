@@ -15,6 +15,5 @@ output/
 
 # Experiment artifacts
 runs/
-archive/*/runs/
-archive/*/runs/**
+
 *.whl
