@@ -194,6 +194,7 @@ class BaseForCausalLM(nn.Module):
             model = AutoModelForCausalLM.from_config(config=config, torch_dtype=torch_dtype, trust_remote_code=trust_remote_code)
         
         if self.quant_config["version"] == "FP8":
+            self.quant_config = self._normalize_fp8_quant_config(self.quant_config)
             # FP8 follows the same from_quantized entrypoint as INT:
             # build empty graph -> replace linear modules -> load offline fp8 checkpoint.
             self._load_fp8_quantized_modules(self, model, self.quant_config)
@@ -212,13 +213,21 @@ class BaseForCausalLM(nn.Module):
             fp8_ckpt = model_weights_path if os.path.isfile(model_weights_path) else os.path.join(model_weights_path, "fp8_model.pt")
             compact_layout = str(self.quant_config.get("checkpoint_layout", "")).startswith("compact_fp8_main")
             if compact_layout:
-                load_checkpoint_in_model(
-                    model,
-                    checkpoint=fp8_ckpt,
-                    device_map=device_map,
-                    offload_folder=offload_folder,
-                    dtype=torch_dtype,
-                )
+                # Memory-first loading path:
+                # 1) materialize weights on CPU,
+                # 2) drop any redundant legacy tensors if present,
+                # 3) dispatch to CUDA afterwards.
+                # This avoids large transient GPU spikes during direct checkpoint->CUDA loading.
+                sd = torch.load(fp8_ckpt, map_location="cpu", weights_only=False)
+                for k in list(sd.keys()):
+                    if (
+                        k.endswith(".weight_main_cache")
+                        or k.endswith(".weight_fp8")
+                        or k.endswith(".fp_weight_t")
+                    ):
+                        sd.pop(k, None)
+                model.load_state_dict(sd, strict=False, assign=True)
+                del sd
             else:
                 # Legacy fallback path for old FP8 artifacts with redundant full tensors.
                 sd = torch.load(fp8_ckpt, map_location="cpu", weights_only=False)
@@ -241,8 +250,8 @@ class BaseForCausalLM(nn.Module):
                 fuse_fp8_llama_model(
                     model,
                     cache=fp8_cache,
-                    streamlined_rmsnorm=True,
-                    ft_mixlib_norm=(not use_scaled_mm),
+                    streamlined_rmsnorm=False,
+                    ft_mixlib_norm=True,
                 )
 
             from accelerate import dispatch_model
@@ -367,8 +376,10 @@ class BaseForCausalLM(nn.Module):
 
     def _load_fp8_quantized_modules(self, model, quant_config):
         layers = self.get_model_layers(model)
-        use_scaled_mm = self._as_bool(quant_config.get("use_scaled_mm", True))
-        fp_index_map = quant_config.get("fp_index_map", {})
+        runtime_cfg = quant_config.get("runtime", {})
+        layout_cfg = quant_config.get("layout", {})
+        use_scaled_mm = self._as_bool(runtime_cfg.get("use_scaled_mm", quant_config.get("use_scaled_mm", True)))
+        fp_index_map = layout_cfg.get("fp_index_map", quant_config.get("fp_index_map", {}))
         compact_layout = str(quant_config.get("checkpoint_layout", "")).startswith("compact_fp8_main")
 
         for i in tqdm(range(len(layers)), desc="Replacing FP8 layers..."):
@@ -383,7 +394,7 @@ class BaseForCausalLM(nn.Module):
                     bit=8,
                     weight_only=False,
                     cache=None,
-                    fp_features_num=int(quant_config.get("fp_features", 256)),
+                    fp_features_num=int(layout_cfg.get("fp_features", quant_config.get("fp_features", 256))),
                     name=f"{i}.{name}",
                     use_scaled_mm=use_scaled_mm,
                 )
@@ -414,9 +425,9 @@ class BaseForCausalLM(nn.Module):
                     q_linear.fp_weight = torch.empty(
                         module.out_features, q_linear.fp_features_num, dtype=torch.float16
                     )
-                    q_linear.fp_weight_t = torch.empty(
-                        q_linear.fp_features_num, module.out_features, dtype=torch.float16
-                    )
+                    # Keep transposed outlier cache ephemeral by default to avoid
+                    # a second persistent outlier matrix at load time/runtime.
+                    q_linear.fp_weight_t = torch.empty(0, dtype=torch.float16)
                 else:
                     q_linear.fp_indices = torch.tensor([], dtype=torch.long)
                     q_linear.int_indices = torch.arange(module.in_features, dtype=torch.long)
@@ -434,6 +445,29 @@ class BaseForCausalLM(nn.Module):
         if isinstance(v, str):
             return v.strip().lower() in ("1", "true", "yes", "on")
         return bool(v)
+
+    @staticmethod
+    def _normalize_fp8_quant_config(cfg):
+        out = dict(cfg)
+        out.setdefault("w_bit", 8)
+        # Keep legacy artifacts on legacy load path when layout marker is absent.
+        out.setdefault("checkpoint_layout", "")
+        runtime = dict(out.get("runtime", {}))
+        runtime.setdefault("kernel", "mixlib_fp8")
+        runtime.setdefault("use_scaled_mm", out.get("use_scaled_mm", True))
+        out["runtime"] = runtime
+        layout = dict(out.get("layout", {}))
+        layout.setdefault("main_weight_key", "weight_fp8_main")
+        layout.setdefault("main_scale_key", "weight_scale")
+        layout.setdefault("outlier_index_key", "fp_indices")
+        layout.setdefault("outlier_weight_key", "fp_weight")
+        layout.setdefault("fp_features", out.get("fp_features", 256))
+        layout.setdefault("fp_index_map", out.get("fp_index_map", {}))
+        out["layout"] = layout
+        out.setdefault("fp_features", int(layout.get("fp_features", 256)))
+        out.setdefault("use_scaled_mm", bool(runtime.get("use_scaled_mm", True)))
+        out.setdefault("fp_index_map", layout.get("fp_index_map", {}))
+        return out
 
     @staticmethod
     @torch.no_grad()

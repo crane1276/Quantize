@@ -85,6 +85,10 @@ class MixLinear_GEMM(nn.Module):
 
         self.arch = torch.cuda.get_device_capability()[0]
         self.name = name
+        # Unified kernel metrics contract across INT/FP routes.
+        self.kernel_main_calls = 0
+        self.kernel_outlier_calls = 0
+        self.kernel_fallback_calls = 0
 
     @classmethod
     def from_linear(cls, linear, bit, weight_only=False, init_only=False,cache=None, 
@@ -195,6 +199,7 @@ class MixLinear_GEMM(nn.Module):
         
 
         cache.ind = self.ind
+        self.kernel_main_calls += 1
 
  
         if self.add_outliers:
@@ -234,6 +239,7 @@ class MixLinear_GEMM(nn.Module):
         if self.arch == 9:
             y = mixlib.gemm(cache.q_xcache,self.q_weight,M, self.out_features, self.in_features)
             if self.ind.shape[0]:
+                self.kernel_outlier_calls += 1
                 outliers_fp16 = torch.mm( cache.activation_outliers ,  self.weight_cache.T) 
                 y1 = mixlib.dequantizeInt8(y, cache.x_scale, self.scale_col, outliers_fp16, 8, M, self.out_features)
                 
@@ -244,6 +250,7 @@ class MixLinear_GEMM(nn.Module):
         else:
 
             if self.ind.shape[0]:
+                self.kernel_outlier_calls += 1
                 
                 outliers_fp16 = torch.mm( cache.activation_outliers ,  self.weight_cache.T) 
                 if self.bit == 8:
@@ -294,6 +301,7 @@ class MixLinear_GEMM(nn.Module):
 
         inputs = x.reshape(-1, x.shape[-1])
         M =  inputs.shape[0]
+        self.kernel_main_calls += 1
 
 
         if not self.forward_without_precondition_len ==  cache.ind.shape[0]:
@@ -320,6 +328,7 @@ class MixLinear_GEMM(nn.Module):
         if self.arch == 9:
             y = mixlib.gemm(cache.q_xcache,self.q_weight,M, self.out_features, self.in_features)
             if self.ind.shape[0]:
+                self.kernel_outlier_calls += 1
                 outliers_fp16 = torch.mm( cache.activation_outliers ,  self.weight_cache.T)
                 y1 = mixlib.dequantizeInt8Silu(y, cache.x_scale, self.scale_col, outliers_fp16, 8, M, self.out_features)
                 
@@ -330,6 +339,7 @@ class MixLinear_GEMM(nn.Module):
         else:    
             if self.bit == 8:        
                 if self.ind.shape[0]:
+                    self.kernel_outlier_calls += 1
  
                     outliers_fp16 = torch.mm( cache.activation_outliers,  self.weight_cache.T)
                 
@@ -352,6 +362,7 @@ class MixLinear_GEMM(nn.Module):
 
             if self.bit == 4:        
                 if self.ind.shape[0]:
+                    self.kernel_outlier_calls += 1
 
 
                     outliers_fp16 = torch.mm( cache.activation_outliers,  
@@ -374,4 +385,11 @@ class MixLinear_GEMM(nn.Module):
 
 
         return y1.reshape(cache.shape)
+
+    def kernel_contract_stats(self):
+        return {
+            "main_calls": int(self.kernel_main_calls),
+            "outlier_calls": int(self.kernel_outlier_calls),
+            "fallback_calls": int(self.kernel_fallback_calls),
+        }
     

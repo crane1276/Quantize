@@ -58,6 +58,8 @@ def main():
     tokenizer.save_pretrained(args.quant_file)
     qcfg["fp_index_map"] = fp_index_map
     qcfg["checkpoint_layout"] = "compact_fp8_main_v1"
+    qcfg.setdefault("layout", {})
+    qcfg["layout"]["fp_index_map"] = fp_index_map
     # Unified schema: keep generic quant_config.json for from_quantized,
     # while preserving legacy quant_config_fp8.json for compatibility.
     with open(os.path.join(args.quant_file, "quant_config.json"), "w", encoding="utf-8") as f:

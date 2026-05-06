@@ -95,6 +95,14 @@ def _compute_batch_logits(_model,tokens, batch_start, batch_size):
 def generate(model, tokens, n_generate, batch_size, cache):
     context_time = 0
     generate_time = []
+    use_cuda_graph = (
+        os.getenv("MIXQ_USE_CUDA_GRAPH", "0") != "0"
+        and torch.cuda.is_available()
+    )
+    graph = None
+    static_inputs = None
+    device = next(model.parameters()).device
+    decode_inputs = torch.empty((batch_size, 1), dtype=tokens.dtype, device=device)
     
 
     with torch.inference_mode():
@@ -109,9 +117,25 @@ def generate(model, tokens, n_generate, batch_size, cache):
         with _nvtx_range("warmup_single_token"):
             for i in range(10):
                 batch_start = i * batch_size
-                inputs = torch.as_tensor(tokens[:, batch_start:batch_start+batch_size], device=next(model.parameters()).device)
-                inputs = inputs.reshape((batch_size,1,))
-                out = model(inputs,use_cache=True)
+                decode_inputs.copy_(tokens[:, batch_start:batch_start+batch_size].reshape((batch_size, 1)))
+                out = model(decode_inputs, use_cache=True)
+        if use_cuda_graph:
+            try:
+                graph_stream = torch.cuda.Stream(device=device)
+                static_inputs = torch.empty((batch_size, 1), dtype=tokens.dtype, device=device)
+                with torch.cuda.stream(graph_stream):
+                    cache.is_prefill = False
+                    static_inputs.copy_(tokens[:, 0:batch_size].reshape((batch_size, 1)))
+                    for _ in range(3):
+                        _ = model(static_inputs, use_cache=True)
+                torch.cuda.current_stream(device).wait_stream(graph_stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    _ = model(static_inputs, use_cache=True)
+            except Exception as graph_err:
+                print(f" -- CUDA Graph disabled (fallback eager): {graph_err}")
+                graph = None
+                static_inputs = None
 
             
 
@@ -124,23 +148,29 @@ def generate(model, tokens, n_generate, batch_size, cache):
         # token = out[0][:, -1].max(1)[1].unsqueeze(1)
 
         with _nvtx_range("decode_loop"):
+            use_event_timing = torch.cuda.is_available()
+            start_event = torch.cuda.Event(enable_timing=True) if use_event_timing else None
+            end_event = torch.cuda.Event(enable_timing=True) if use_event_timing else None
             for i in range(n_generate):
                 batch_start = i * batch_size
-                torch.cuda.synchronize()
-                
 
                 # decode tokens
                 cache.is_prefill = False
-                inputs = torch.as_tensor(tokens[:, batch_start:batch_start+batch_size], device=next(model.parameters()).device)
-                inputs = inputs.reshape((batch_size,1,))
+                decode_inputs.copy_(tokens[:, batch_start:batch_start+batch_size].reshape((batch_size, 1)))
                 start = time.time()
-                
-
-                out = model(inputs,use_cache=True)
-                torch.cuda.synchronize()            
-
-
-                generate_time.append(time.time() - start)
+                if use_event_timing:
+                    start_event.record()
+                if graph is not None and static_inputs is not None:
+                    static_inputs.copy_(decode_inputs)
+                    graph.replay()
+                else:
+                    out = model(decode_inputs, use_cache=True)
+                if use_event_timing:
+                    end_event.record()
+                    end_event.synchronize()
+                    generate_time.append(start_event.elapsed_time(end_event) / 1000.0)
+                else:
+                    generate_time.append(time.time() - start)
 
 
     print("--- generate time ---")

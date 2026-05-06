@@ -370,9 +370,9 @@ class QuantAttentionFusedBaichuan13B(torch.nn.Module):
                 else:
                     attention_mask = attention_mask[:, -1:, :]
             attn_weights = attn_weights + attention_mask
-            attn_weights = torch.max(
-                attn_weights, torch.tensor(torch.finfo(attn_weights.dtype).min)
-            )
+            # Avoid creating a CPU scalar tensor each decode step, and clamp in-place
+            # to reduce tiny tensor allocations in decode hotpath.
+            attn_weights.clamp_(min=torch.finfo(attn_weights.dtype).min)
 
         attn_weights = torch.nn.functional.softmax(attn_weights, dim=-1)
         attn_output = torch.matmul(attn_weights, value_states)

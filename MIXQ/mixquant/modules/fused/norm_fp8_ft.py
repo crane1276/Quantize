@@ -26,6 +26,7 @@ def _torch_prepare_fp8_linear_cache(
     fp_indices: torch.Tensor,
     cache: object,
     fp_outliers_fp16: Optional[torch.Tensor] = None,
+    reuse_count: int = 1,
 ) -> None:
     """
     Match FP8Linear.forward: scalar x_scale from int columns; int/main tensor -> fp8;
@@ -38,8 +39,10 @@ def _torch_prepare_fp8_linear_cache(
     fp_idx = fp_indices.to(device=x2.device, dtype=torch.long)
 
     x_main = x2[:, int_idx] if int_idx.numel() > 0 else x2
-    x_scale = torch.max(torch.abs(x_main)).float().clamp_min(1e-8) / 448.0
-    x_fp8 = (x_main / x_scale).to(torch.float8_e4m3fn)
+    max_abs = torch.max(torch.abs(x_main)).float().clamp_min(1e-8)
+    x_scale = max_abs / 448.0
+    inv_scale = 448.0 / max_abs
+    x_fp8 = (x_main * inv_scale).to(torch.float8_e4m3fn)
 
     cache.ft_x_fp8 = x_fp8
     cache.ft_x_scale = x_scale.reshape(1).to(x2.device, dtype=torch.float32)
@@ -51,6 +54,7 @@ def _torch_prepare_fp8_linear_cache(
             x2[:, fp_idx] if fp_idx.numel() > 0 else x2.new_empty((x2.shape[0], 0))
         )
     cache.ft_linear_out_shape = x_shape
+    cache.ft_x_reuse_remaining = int(max(reuse_count, 1))
 
 
 def _layernorm_cuda_only(x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor) -> None:
@@ -59,16 +63,16 @@ def _layernorm_cuda_only(x: torch.Tensor, weight: torch.Tensor, eps: float, out:
 
 def replace_llama_rmsnorms_with_fp8_ft(model: nn.Module, cache: object) -> nn.Module:
     """
-    Swap decoder RMSNorms for FasterTransformerRMSNormFP8 and wire next_layer to fused FP8 linears.
-    Call after fuse_fp8_llama_model (W_pack / gate_up must exist). Does not touch INT8 FT norms.
+    Swap decoder RMSNorms for FasterTransformerRMSNormFP8 and wire next_layer to FP8 linears.
+    Call after fuse_fp8_llama_model (W_pack / up_proj_ must exist). Does not touch INT8 FT norms.
     """
     for layer in model.model.layers:
         attn = layer.self_attn
         if not hasattr(attn, "W_pack"):
             raise TypeError("replace_llama_rmsnorms_with_fp8_ft: expected QuantAttentionFused with W_pack")
         mlp = layer.mlp
-        if not hasattr(mlp, "gate_up"):
-            raise TypeError("replace_llama_rmsnorms_with_fp8_ft: expected FP8MixLlamaMLP with gate_up")
+        if not hasattr(mlp, "up_proj_"):
+            raise TypeError("replace_llama_rmsnorms_with_fp8_ft: expected MixLlamaMLP-like module with up_proj_")
 
         layer.input_layernorm = FasterTransformerRMSNormFP8.from_rmsnorm(layer.input_layernorm, cache)
         layer.input_layernorm.next_layer = attn.W_pack
@@ -76,7 +80,7 @@ def replace_llama_rmsnorms_with_fp8_ft(model: nn.Module, cache: object) -> nn.Mo
         layer.post_attention_layernorm = FasterTransformerRMSNormFP8.from_rmsnorm(
             layer.post_attention_layernorm, cache
         )
-        layer.post_attention_layernorm.next_layer = mlp.gate_up
+        layer.post_attention_layernorm.next_layer = mlp.up_proj_
 
     model.model.norm = FasterTransformerRMSNormFP8.from_rmsnorm(model.model.norm, cache)
     model.model.norm.next_layer = None
@@ -84,10 +88,11 @@ def replace_llama_rmsnorms_with_fp8_ft(model: nn.Module, cache: object) -> nn.Mo
 
 
 def wire_fp8_ft_mix_cache(model: nn.Module, cache: object) -> None:
-    """Attach shared MixLib cache to fused FP8 QKV / gate-up for FT norm prep consumption."""
+    """Attach shared MixLib cache to fused FP8 QKV / MLP linears for FT norm prep consumption."""
     for layer in model.model.layers:
         layer.self_attn.W_pack.mix_cache = cache
-        layer.mlp.gate_up.mix_cache = cache
+        layer.mlp.up_proj_.mix_cache = cache
+        layer.mlp.gate_proj_.mix_cache = cache
 
 
 class FasterTransformerRMSNormFP8(nn.Module):
@@ -139,8 +144,14 @@ class FasterTransformerRMSNormFP8(nn.Module):
                 outliers, _quant_out = fn(x, self.weight, out, self.variance_epsilon, ind32, scaleRow)
 
                 # 2) 用 extract 的 outliers 覆盖 cache 的 fp 通道；主通道仍按 scalar x_scale 计算（与 FP8Linear / mixlib fp8_gemm_forward 一致）。
+                reuse_count = 2 if ("mlp.up_proj" in str(getattr(nl, "name", ""))) else 1
                 _torch_prepare_fp8_linear_cache(
-                    out, nl.int_indices, nl.fp_indices, self.cache, fp_outliers_fp16=outliers
+                    out,
+                    nl.int_indices,
+                    nl.fp_indices,
+                    self.cache,
+                    fp_outliers_fp16=outliers,
+                    reuse_count=reuse_count,
                 )
                 if self.cache is not None:
                     self.cache.ft_fp8_extract_hits = int(getattr(self.cache, "ft_fp8_extract_hits", 0)) + 1
@@ -154,7 +165,14 @@ class FasterTransformerRMSNormFP8(nn.Module):
         # Fallback: 先算完整 norm，再用 python 切片生成 fp outliers。
         out = torch.empty_like(x)
         _layernorm_cuda_only(x, self.weight, self.variance_epsilon, out)
-        _torch_prepare_fp8_linear_cache(out, nl.int_indices, nl.fp_indices, self.cache)
+        reuse_count = 2 if ("mlp.up_proj" in str(getattr(nl, "name", ""))) else 1
+        _torch_prepare_fp8_linear_cache(
+            out,
+            nl.int_indices,
+            nl.fp_indices,
+            self.cache,
+            reuse_count=reuse_count,
+        )
         if self.cache is not None:
             self.cache.ft_fp8_fallback_hits = int(getattr(self.cache, "ft_fp8_fallback_hits", 0)) + 1
         return out

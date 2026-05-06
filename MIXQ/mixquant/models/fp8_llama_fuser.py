@@ -1,7 +1,11 @@
-"""
-Fuse FP8 Llama: QKV + gate/up single matmul, QuantAttentionFused + flash_attn (same as INT8 graph).
-Optional: LlamaRMSNormFP8Bridge (F.rms_norm), or ft_mixlib_norm (mixlib layernorm_forward_cuda + cache for FP8 linear).
-INT8 path still uses FasterTransformerRMSNorm in norm.py unchanged.
+"""Fuse FP8 Llama following INT route shell.
+
+INT-aligned outer flow:
+- QuantAttentionFused with W_pack
+- MixLlamaMLP(gate, down, up)
+- FT-style norm wiring via next_layer + shared cache
+
+Only linear operator internals remain FP-specific.
 """
 
 from typing import Optional
@@ -9,11 +13,12 @@ from typing import Optional
 import torch.nn as nn
 
 from mixquant.Cache import MixLibCache
-from mixquant.modules.fp8_fused_linear import FP8GateUpLinear, FP8MixLlamaMLP, FP8QKVLinear
-from mixquant.modules.fp8_fused_norm import replace_llama_rmsnorms_with_fp8_bridge
+from mixquant.modules.fp8_fused_linear import FP8QKVLinear
 from mixquant.modules.fused.norm_fp8_ft import replace_llama_rmsnorms_with_fp8_ft, wire_fp8_ft_mix_cache
 from mixquant.modules.fp8_linear import FP8Linear
+from mixquant.modules.fp8_mix_linear import MixLinear_FP8
 from mixquant.modules.fused.attn import QuantAttentionFused
+from mixquant.modules.fused.mlp import MixLlamaMLP
 from transformers.models.llama.modeling_llama import LlamaMLP
 
 
@@ -27,15 +32,13 @@ def _is_fp8_llama_attn(attn: nn.Module) -> bool:
 def fuse_fp8_llama_model(
     model: nn.Module,
     cache: Optional[MixLibCache] = None,
-    streamlined_rmsnorm: bool = True,
-    ft_mixlib_norm: bool = False,
+    streamlined_rmsnorm: bool = False,
+    ft_mixlib_norm: bool = True,
 ) -> nn.Module:
     """
     In-place: replace self_attn with QuantAttentionFused + FP8QKVLinear,
-    mlp with FP8MixLlamaMLP + FP8GateUpLinear.
-    If ft_mixlib_norm, use mixlib layernorm_forward_cuda + FT-style next_layer -> FP8QKVLinear / FP8GateUpLinear
-    (no change to INT8 FasterTransformerRMSNorm in norm.py).
-    Elif streamlined_rmsnorm, replace RMSNorm modules with F.rms_norm-based bridge (PyTorch-only).
+    mlp with MixLlamaMLP shell (INT-equivalent outer flow) using MixLinear_FP8.
+    Norm/cache flow uses FT-style next_layer wiring for FP8 linears.
     """
     if cache is None:
         cache = MixLibCache(bit=8)
@@ -83,18 +86,15 @@ def fuse_fp8_llama_model(
         if not isinstance(mlp, LlamaMLP):
             continue
         if not (
-            isinstance(mlp.gate_proj, FP8Linear)
-            and isinstance(mlp.up_proj, FP8Linear)
-            and isinstance(mlp.down_proj, FP8Linear)
+            isinstance(mlp.gate_proj, MixLinear_FP8)
+            and isinstance(mlp.up_proj, MixLinear_FP8)
+            and isinstance(mlp.down_proj, MixLinear_FP8)
         ):
             continue
-        gu = FP8GateUpLinear.from_two_fp8(mlp.gate_proj, mlp.up_proj)
-        layer.mlp = FP8MixLlamaMLP(gu, mlp.down_proj)
+        layer.mlp = MixLlamaMLP(mlp.gate_proj, mlp.down_proj, mlp.up_proj, cache)
 
     if ft_mixlib_norm:
         wire_fp8_ft_mix_cache(model, cache)
         replace_llama_rmsnorms_with_fp8_ft(model, cache)
-    elif streamlined_rmsnorm:
-        replace_llama_rmsnorms_with_fp8_bridge(model)
 
     return model

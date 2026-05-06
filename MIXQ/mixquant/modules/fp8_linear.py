@@ -51,8 +51,20 @@ class FP8Linear(nn.Module):
         # Keep stats enabled by default so benchmark output is informative.
         # Set MIXQ_FP8_STATS=0 to disable if needed.
         self.enable_stats = os.getenv("MIXQ_FP8_STATS", "1") != "0"
+        self.intlike_outlier_policy = os.getenv("MIXQ_FP8_INTLIKE_OUTLIER", "1") != "0"
+        # Default off to reduce persistent VRAM; enable for speed-oriented runs.
+        self.cache_fp_weight_t = os.getenv("MIXQ_FP8_CACHE_FP_WEIGHT_T", "0") != "0"
+        self.cache_fp_weight_t_contig = os.getenv("MIXQ_FP8_CACHE_FP_WEIGHT_T_CONTIG", "0") != "0"
+        # Reduce host syncs from per-call outlier gating (`.item()`) by checking
+        # threshold every N calls and reusing the previous decision in between.
+        self.outlier_check_interval = max(1, int(os.getenv("MIXQ_FP8_OUTLIER_CHECK_INTERVAL", "8")))
+        self._outlier_check_countdown = 0
+        self._cached_outlier_active = True
+        self.sigma = 6.0
         self._mixlib_fp8_fn = None
         self._mixlib_fp8_fused_fn = None
+        self._gather_indices_cat = None
+        self.kernel_outlier_calls = 0
         if bias:
             self.register_buffer("bias", torch.zeros(out_features, dtype=torch.float16))
         else:
@@ -62,8 +74,26 @@ class FP8Linear(nn.Module):
     def _quantize_to_fp8(weight: torch.Tensor):
         max_abs = torch.max(torch.abs(weight)).clamp_min(1e-8)
         scale = max_abs / 448.0  # e4m3fn dynamic range approx
-        w_scaled = (weight / scale).to(torch.float8_e4m3fn)
+        inv_scale = 448.0 / max_abs
+        w_scaled = (weight * inv_scale).to(torch.float8_e4m3fn)
         return w_scaled, scale.float()
+
+    @property
+    def ind(self):
+        # INT-style interface alias: outlier indices
+        return self.fp_indices
+
+    @property
+    def weight_cache(self):
+        # INT-style interface alias: outlier weight cache
+        return self.fp_weight
+
+    def kernel_contract_stats(self):
+        return {
+            "main_calls": int(self.mixlib_fp8_gemm_hits.item()),
+            "outlier_calls": int(self.kernel_outlier_calls),
+            "fallback_calls": int(self.fallback_hits.item()),
+        }
 
     @classmethod
     def from_linear(
@@ -94,7 +124,6 @@ class FP8Linear(nn.Module):
         mod.fp_indices = fp_indices
         if mod.fp_features_num > 0:
             mod.fp_weight = linear.weight.data[:, fp_indices].to(torch.float16).to(dev)
-            mod.fp_weight_t = mod.fp_weight.t().contiguous()
 
         w_main = linear.weight.data[:, int_indices].float().contiguous().to(dev)
         w_fp8, scale = cls._quantize_to_fp8(w_main)
@@ -106,6 +135,11 @@ class FP8Linear(nn.Module):
 
         if linear.bias is not None:
             mod.bias.copy_(linear.bias.data.to(torch.float16).to(dev))
+        if hasattr(mod, "cache") and mod.cache is not None and hasattr(mod.cache, "sigma"):
+            try:
+                mod.sigma = float(mod.cache.sigma.item())
+            except Exception:
+                mod.sigma = float(mod.cache.sigma)
         return mod
 
     def _try_consume_ft_norm_cache(self, x2: torch.Tensor):
@@ -118,22 +152,31 @@ class FP8Linear(nn.Module):
             return None
         expected_k = self.int_features_num if self.fp_features_num > 0 else x2.shape[1]
         if x_fp8.dim() != 2 or x_fp8.shape[0] != x2.shape[0] or x_fp8.shape[1] != expected_k:
+            # Cache prepared for a different linear; clear stale pack to avoid reusing wrong payload.
+            mc.ft_x_fp8 = None
+            mc.ft_x_scale = None
+            if hasattr(mc, "ft_x_fp16_fp_channels"):
+                mc.ft_x_fp16_fp_channels = None
+            if hasattr(mc, "ft_x_fp16_full"):
+                mc.ft_x_fp16_full = None
+            if hasattr(mc, "ft_x_reuse_remaining"):
+                mc.ft_x_reuse_remaining = 0
             return None
         x_scale = mc.ft_x_scale
         x_out_fp_channels = getattr(mc, "ft_x_fp16_fp_channels", None)
-        if x_out_fp_channels is None:
-            x_full = getattr(mc, "ft_x_fp16_full", None)
-            if x_full is None:
-                return None
-            x_out_fp_channels = x_full[:, self.fp_indices] if self.fp_features_num > 0 else None
-        else:
-            x_full = None
-        mc.ft_x_fp8 = None
-        mc.ft_x_scale = None
-        if hasattr(mc, "ft_x_fp16_fp_channels"):
-            mc.ft_x_fp16_fp_channels = None
-        if hasattr(mc, "ft_x_fp16_full"):
-            mc.ft_x_fp16_full = None
+        if x_out_fp_channels is None and self.fp_features_num > 0:
+            # FT cache should directly provide fp-channel activations.
+            # Avoid fallback index-select from full tensor to reduce gather overhead.
+            return None
+        remaining = int(getattr(mc, "ft_x_reuse_remaining", 1)) - 1
+        mc.ft_x_reuse_remaining = remaining
+        if remaining <= 0:
+            mc.ft_x_fp8 = None
+            mc.ft_x_scale = None
+            if hasattr(mc, "ft_x_fp16_fp_channels"):
+                mc.ft_x_fp16_fp_channels = None
+            if hasattr(mc, "ft_x_fp16_full"):
+                mc.ft_x_fp16_full = None
         if hasattr(mc, "ft_linear_out_shape"):
             delattr(mc, "ft_linear_out_shape")
         return x_fp8, x_scale, x_out_fp_channels
@@ -159,17 +202,21 @@ class FP8Linear(nn.Module):
         if fn is None:
             # Keep compatibility with older mixlib builds.
             out = self._mixlib_fp8_main_gemm(x_fp8, x_scale)
-            if x_fp is not None and x_fp.numel() > 0:
-                fp_w_t = self.fp_weight_t if self.fp_weight_t.numel() > 0 else self.fp_weight.t().contiguous()
-                self.fp_weight_t = fp_w_t
-                fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp.dtype else fp_w_t.to(x_fp.dtype)
-                out = torch.addmm(out, x_fp, fp_w_for_x, beta=1.0, alpha=1.0)
+            x_fp_use, fp_w_t = self._dynamic_fp_pack(x_fp)
+            if x_fp_use is not None and fp_w_t is not None:
+                self.kernel_outlier_calls += 1
+                fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp_use.dtype else fp_w_t.to(x_fp_use.dtype)
+                out = torch.addmm(out, x_fp_use, fp_w_for_x, beta=1.0, alpha=1.0)
             if self.bias is not None:
-                out = out + self.bias
+                out.add_(self.bias)
             return out
-        fp_w_t = self.fp_weight_t if self.fp_weight_t.numel() > 0 else self.fp_weight.t().contiguous()
-        self.fp_weight_t = fp_w_t
-        x_fp_arg = x_fp if (x_fp is not None and x_fp.numel() > 0) else self._empty_fp16_mat
+        x_fp_arg = self._empty_fp16_mat
+        fp_w_t = self._empty_fp16_mat
+        x_fp_use, fp_w_t_use = self._dynamic_fp_pack(x_fp)
+        if x_fp_use is not None and fp_w_t_use is not None:
+            self.kernel_outlier_calls += 1
+            x_fp_arg = x_fp_use
+            fp_w_t = fp_w_t_use
         bias_arg = self.bias if self.bias is not None else self._empty_fp16_vec
         return fn(
             x_fp8,
@@ -203,6 +250,56 @@ class FP8Linear(nn.Module):
             return None
         return torch.index_select(x2, dim=1, index=self.fp_indices)
 
+    def _select_main_and_fp_inputs(self, x2: torch.Tensor):
+        if self.fp_features_num <= 0:
+            return x2, None
+        cat_idx = self._gather_indices_cat
+        if (
+            cat_idx is None
+            or cat_idx.device != x2.device
+            or cat_idx.dtype != self.int_indices.dtype
+            or cat_idx.numel() != (self.int_features_num + self.fp_features_num)
+        ):
+            cat_idx = torch.cat((self.int_indices, self.fp_indices), dim=0)
+            self._gather_indices_cat = cat_idx
+        gathered = torch.index_select(x2, dim=1, index=cat_idx)
+        split_k = self.int_features_num
+        return gathered[:, :split_k], gathered[:, split_k:]
+
+    def _outlier_threshold(self) -> float:
+        return float(self.sigma) / 127.0
+
+    def _dynamic_fp_pack(self, x_fp: torch.Tensor | None):
+        if x_fp is None or x_fp.numel() == 0 or self.fp_features_num <= 0:
+            return None, None
+        def _get_fp_w_t():
+            if self.cache_fp_weight_t and self.fp_weight_t.numel() > 0:
+                return self.fp_weight_t
+            fp_w_t_local = self.fp_weight.t()
+            if self.cache_fp_weight_t_contig:
+                fp_w_t_local = fp_w_t_local.contiguous()
+            if self.cache_fp_weight_t or self.cache_fp_weight_t_contig:
+                self.fp_weight_t = fp_w_t_local
+            return fp_w_t_local
+        if not self.intlike_outlier_policy:
+            fp_w_t = _get_fp_w_t()
+            return x_fp, fp_w_t
+        # INT-like runtime gating: trigger outlier branch only when activation exceeds threshold.
+        # Keep full outlier columns once triggered to avoid costly per-call dynamic column gather.
+        if self.outlier_check_interval <= 1:
+            active = float(torch.max(torch.abs(x_fp)).item()) > self._outlier_threshold()
+        elif self._outlier_check_countdown <= 0:
+            active = float(torch.max(torch.abs(x_fp)).item()) > self._outlier_threshold()
+            self._cached_outlier_active = active
+            self._outlier_check_countdown = self.outlier_check_interval - 1
+        else:
+            self._outlier_check_countdown -= 1
+            active = self._cached_outlier_active
+        if not active:
+            return None, None
+        fp_w_t = _get_fp_w_t()
+        return x_fp, fp_w_t
+
     def forward(self, x: torch.Tensor, cache=None, unfused: bool = False):
         _ = (cache, unfused)
         x_shape = x.shape
@@ -217,8 +314,19 @@ class FP8Linear(nn.Module):
             x_fp8, x_scale, x_fp_channels = ft_pack
             x_fp = x_fp_channels if (self.fp_features_num > 0) else None
         else:
-            x_main = self._select_main_inputs(x2)
-            x_fp = self._select_fp_inputs(x2)
+            skip_fp_gather = (
+                self.fp_features_num > 0
+                and self.intlike_outlier_policy
+                and self.outlier_check_interval > 1
+                and (not self._cached_outlier_active)
+                and self._outlier_check_countdown > 0
+            )
+            if skip_fp_gather:
+                x_main = self._select_main_inputs(x2)
+                self._outlier_check_countdown -= 1
+                x_fp = None
+            else:
+                x_main, x_fp = self._select_main_and_fp_inputs(x2)
 
         use_scaled_path = self.use_scaled_mm and x2.is_cuda
         if use_scaled_path:
@@ -227,8 +335,10 @@ class FP8Linear(nn.Module):
             if ft_pack is not None:
                 pass
             else:
-                x_scale = (torch.max(torch.abs(x_main)).float().clamp_min(1e-8) / 448.0)
-                x_fp8 = (x_main / x_scale).to(torch.float8_e4m3fn)
+                max_abs = torch.max(torch.abs(x_main)).float().clamp_min(1e-8)
+                x_scale = max_abs / 448.0
+                inv_scale = 448.0 / max_abs
+                x_fp8 = (x_main * inv_scale).to(torch.float8_e4m3fn)
             out2 = self._mixlib_fp8_main_gemm_fused(
                 x_fp8,
                 x_scale,
@@ -251,19 +361,21 @@ class FP8Linear(nn.Module):
             out2 = torch.nn.functional.linear(in_main, w.to(in_main.dtype), None)
 
         if self.fp_features_num > 0 and not use_scaled_path:
-            fp_w_t = self.fp_weight_t
-            if fp_w_t.numel() == 0:
-                fp_w_t = self.fp_weight.t().contiguous()
-                self.fp_weight_t = fp_w_t
+            x_fp_use, fp_w_t = self._dynamic_fp_pack(x_fp)
             # Use addmm to fuse fp16 outlier GEMM and output accumulation.
-            if self.bias is not None:
-                fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp.dtype else fp_w_t.to(x_fp.dtype)
-                out2 = torch.addmm(out2 + self.bias, x_fp, fp_w_for_x, beta=1.0, alpha=1.0)
-            else:
-                fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp.dtype else fp_w_t.to(x_fp.dtype)
-                out2 = torch.addmm(out2, x_fp, fp_w_for_x, beta=1.0, alpha=1.0)
+            if x_fp_use is not None and fp_w_t is not None:
+                self.kernel_outlier_calls += 1
+                if self.bias is not None:
+                    fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp_use.dtype else fp_w_t.to(x_fp_use.dtype)
+                    out2.add_(self.bias)
+                    out2 = torch.addmm(out2, x_fp_use, fp_w_for_x, beta=1.0, alpha=1.0)
+                else:
+                    fp_w_for_x = fp_w_t if fp_w_t.dtype == x_fp_use.dtype else fp_w_t.to(x_fp_use.dtype)
+                    out2 = torch.addmm(out2, x_fp_use, fp_w_for_x, beta=1.0, alpha=1.0)
+            elif self.bias is not None:
+                out2.add_(self.bias)
         elif self.bias is not None and not use_scaled_path:
-            out2 = out2 + self.bias
+            out2.add_(self.bias)
 
         if x.dim() > 2:
             return out2.reshape(*x_shape[:-1], self.out_features)

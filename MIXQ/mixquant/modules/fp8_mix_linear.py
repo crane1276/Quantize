@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 
 from mixquant.modules.fp8_linear import FP8Linear
 
@@ -80,3 +81,8 @@ class MixLinear_FP8(FP8Linear):
     def forward(self, x, cache=None, unfused: bool = False):
         # Mirror MixLinear_GEMM forward signature.
         return super().forward(x, cache=cache, unfused=unfused)
+
+    @torch.no_grad()
+    def forward_without_preconditionFusedSilu(self, x, cache=None):
+        # Keep MixLlamaMLP call pattern identical to INT path.
+        return F.silu(self.forward(x, cache=cache))

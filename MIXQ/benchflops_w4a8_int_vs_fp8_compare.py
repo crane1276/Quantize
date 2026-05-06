@@ -36,7 +36,6 @@ import io
 import json
 import os
 import re
-import subprocess
 import sys
 
 import numpy as np
@@ -50,6 +49,7 @@ from mixquant import AutoForCausalLM as MixAutoForCausalLM
 from mixquant.models.fp8_llama_fuser import fuse_fp8_llama_model
 from mixquant.modules.fp8_fused_norm import apply_torch_compile_fp8_blocks
 from mixquant.modules.fp8_linear import FP8Linear
+from mixquant.modules.linear import MixLinear_GEMM
 from mixquant.utils.module import get_named_linears, set_op_by_name
 
 
@@ -79,11 +79,19 @@ def _parse_vram_gb(text: str) -> float | None:
     return None
 
 
-def _run_subpy(script: str, argv: list[str], env: dict[str, str]) -> tuple[int, str]:
-    cmd = [sys.executable, os.path.join(_mixq_root(), script)] + argv
-    p = subprocess.run(cmd, cwd=_mixq_root(), env=env, capture_output=True, text=True)
-    out = (p.stdout or "") + (p.stderr or "")
-    return p.returncode, out
+def _parse_kernel_contract(text: str, route: str) -> dict[str, int] | None:
+    m = re.search(
+        rf"\*\* Kernel Contract Stats\[{re.escape(route)}\]:\s*layers=(\d+),\s*main_calls=(\d+),\s*outlier_calls=(\d+),\s*fallback_calls=(\d+)",
+        text,
+    )
+    if not m:
+        return None
+    return {
+        "layers": int(m.group(1)),
+        "main_calls": int(m.group(2)),
+        "outlier_calls": int(m.group(3)),
+        "fallback_calls": int(m.group(4)),
+    }
 
 
 # ----- FP8 离线产物加载辅助（仅本脚本使用） -----
@@ -107,6 +115,25 @@ def report_fp8_path_stats(model: torch.nn.Module) -> None:
         f" ** FP8 Path Stats: layers={layer_count}, mixlib_fp8_path_hits={scaled_total}, "
         f"mixlib_fp8_gemm_hits={mixlib_total}, fallback_hits={fallback_total}, "
         f"fallback_ratio={ratio:.4f}%"
+    )
+
+
+def report_kernel_contract_stats(model: torch.nn.Module, route: str) -> None:
+    main_calls = 0
+    outlier_calls = 0
+    fallback_calls = 0
+    layers = 0
+    for m in model.modules():
+        if isinstance(m, (MixLinear_GEMM, FP8Linear)):
+            layers += 1
+            if hasattr(m, "kernel_contract_stats"):
+                s = m.kernel_contract_stats()
+                main_calls += int(s.get("main_calls", 0))
+                outlier_calls += int(s.get("outlier_calls", 0))
+                fallback_calls += int(s.get("fallback_calls", 0))
+    print(
+        f" ** Kernel Contract Stats[{route}]: layers={layers}, "
+        f"main_calls={main_calls}, outlier_calls={outlier_calls}, fallback_calls={fallback_calls}"
     )
 
 
@@ -300,7 +327,7 @@ def run_native_fp8_decode_benchmark(
     batch_size: int,
     seq_length: int,
     dataset_path: str,
-) -> tuple[float | None, float | None]:
+) -> tuple[float | None, float | None, dict[str, int] | None]:
     os.environ["BATCH_SIZE"] = str(batch_size)
     os.environ["WORLD_SIZE"] = "1"
 
@@ -340,6 +367,7 @@ def run_native_fp8_decode_benchmark(
         decode_tps = 1.0 / np.median(gen_times) * batch_size
         print(f" ** Speed (Decode): {decode_tps:.2f} tokens/second")
         print(f" ** Max Memory (VRAM): {memory_used:.2f} GB ({memory_pct:.2f}%)")
+        report_kernel_contract_stats(model, "FP8_NATIVE")
         report_native_fp8_stats(model)
 
     printed = buf.getvalue()
@@ -350,7 +378,7 @@ def run_native_fp8_decode_benchmark(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return _parse_decode_tps(printed), _parse_vram_gb(printed)
+    return _parse_decode_tps(printed), _parse_vram_gb(printed), _parse_kernel_contract(printed, "FP8_NATIVE")
 
 
 def run_fp8_fused_decode_benchmark(
@@ -366,7 +394,7 @@ def run_fp8_fused_decode_benchmark(
     compile_layers: bool,
     compile_mode: str,
     warm_cache_rounds: int,
-) -> tuple[float | None, float | None]:
+) -> tuple[float | None, float | None, dict[str, int] | None]:
     os.environ["BATCH_SIZE"] = str(batch_size)
     os.environ["WORLD_SIZE"] = "1"
 
@@ -441,6 +469,7 @@ def run_fp8_fused_decode_benchmark(
         print(f" ** Speed (Decode): {decode_tps:.2f} tokens/second")
         print(f" ** Max Memory (VRAM): {memory_used:.2f} GB ({memory_pct:.2f}%)")
         report_fp8_path_stats(model)
+        report_kernel_contract_stats(model, "FP8")
         prof = os.getenv("MIXLIB_FP8_PROFILE", "")
         if prof and prof != "0":
             try:
@@ -480,7 +509,69 @@ def run_fp8_fused_decode_benchmark(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return _parse_decode_tps(printed), _parse_vram_gb(printed)
+    return _parse_decode_tps(printed), _parse_vram_gb(printed), _parse_kernel_contract(printed, "FP8")
+
+
+def run_int_decode_benchmark(
+    *,
+    model_path: str,
+    quant_path: str,
+    bit: int,
+    batch_size: int,
+    seq_length: int,
+    dataset_path: str,
+    safetensors: bool,
+) -> tuple[float | None, float | None, dict[str, int] | None]:
+    os.environ["BATCH_SIZE"] = str(batch_size)
+    os.environ["WORLD_SIZE"] = "1"
+    cache = MixLibCache(bit=bit)
+    mix_model = MixAutoForCausalLM.from_quantized(
+        model_path,
+        quant_filename=quant_path,
+        trust_remote_code=True,
+        fuse_layers=True,
+        max_new_tokens=seq_length,
+        batch_size=batch_size,
+        safetensors=safetensors,
+        mix=True,
+        cache=cache,
+    )
+    model = mix_model.model
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    if not tokenizer.pad_token_id:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.model_max_length = sys.maxsize
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        print("downloading data......")
+        text = prepare_data(dataset_path)
+        print("done......")
+        tokens = tokenizer(text, truncation=False, return_tensors="pt").input_ids.to("cuda")
+        print(" -- Warming up...")
+        warmup(model)
+        torch.cuda.reset_peak_memory_stats()
+        print(f" -- Generating {seq_length} tokens,  in context...")
+        gen_times = generate(model, tokens, seq_length, batch_size, cache)
+        device = next(model.parameters()).device
+        memory_used = torch.cuda.max_memory_allocated(device) / (1024**3)
+        memory_pct = memory_used / (torch.cuda.get_device_properties(device).total_memory / (1024**3)) * 100
+        decode_tps = 1.0 / np.median(gen_times) * batch_size
+        print(f" ** Speed (Decode): {decode_tps:.2f} tokens/second")
+        print(f" ** Max Memory (VRAM): {memory_used:.2f} GB ({memory_pct:.2f}%)")
+        report_kernel_contract_stats(model, "INT")
+
+    printed = buf.getvalue()
+    print(printed, end="")
+    del tokens
+    del tokenizer
+    del cache
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return _parse_decode_tps(printed), _parse_vram_gb(printed), _parse_kernel_contract(printed, "INT")
 
 
 def main() -> None:
@@ -528,42 +619,29 @@ def main() -> None:
     if args.int_only and args.fp8_only:
         p.error("不能同时指定 --int_only 与 --fp8_only")
 
-    env = os.environ.copy()
-    env["BATCH_SIZE"] = str(args.batch_size)
-    env["WORLD_SIZE"] = "1"
     if args.cuda_alloc_expandable:
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-        env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-    results: dict[str, tuple[float | None, float | None, int]] = {}
+    results: dict[str, tuple[float | None, float | None, int, dict[str, int] | None]] = {}
 
     int_result_key = f"INT_W{args.int_bit}A8_mix"
 
     if not args.fp8_only:
-        int_argv = [
-            "--model_path",
-            args.model_path,
-            "--quant_file",
-            args.int_quant_file,
-            "--model_type",
-            "mix",
-            "--batch_size",
-            str(args.batch_size),
-            "--seq_length",
-            str(args.seq_length),
-            "--dataset_path",
-            args.dataset_path,
-            "--bit",
-            str(args.int_bit),
-        ]
-        if args.safetensors:
-            int_argv.append("--safetensors")
-        print(f"============= W{args.int_bit}A8 INT (mix, benchflops.py --bit {args.int_bit}) =============")
-        rc, out = _run_subpy("benchflops.py", int_argv, env)
-        print(out)
-        results[int_result_key] = (_parse_decode_tps(out), _parse_vram_gb(out), rc)
-        if rc != 0:
-            print(f"[compare] INT 子进程退出码 {rc}", file=sys.stderr)
+        print(f"============= W{args.int_bit}A8 INT (mix, unified runner) =============")
+        try:
+            tps, vram, kstats = run_int_decode_benchmark(
+                model_path=args.model_path,
+                quant_path=args.int_quant_file,
+                bit=args.int_bit,
+                batch_size=args.batch_size,
+                seq_length=args.seq_length,
+                dataset_path=args.dataset_path,
+                safetensors=args.safetensors,
+            )
+            results[int_result_key] = (tps, vram, 0, kstats)
+        except Exception as e:
+            print(f"[compare] INT 路径异常: {e}", file=sys.stderr)
+            results[int_result_key] = (None, None, 1, None)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -571,7 +649,7 @@ def main() -> None:
     if not args.int_only:
         print("============= FLOAT / FP8 fused (MIXQ offline artifacts) =============")
         try:
-            tps, vram = run_fp8_fused_decode_benchmark(
+            tps, vram, kstats = run_fp8_fused_decode_benchmark(
                 model_path=args.model_path,
                 quant_path=args.fp8_quant_path,
                 batch_size=args.batch_size,
@@ -584,25 +662,25 @@ def main() -> None:
                 compile_mode=args.compile_mode,
                 warm_cache_rounds=max(args.fp8_warm_cache_rounds, 0),
             )
-            results["FP8_fused"] = (tps, vram, 0)
+            results["FP8_fused"] = (tps, vram, 0, kstats)
         except Exception as e:
             print(f"[compare] FP8 路径异常: {e}", file=sys.stderr)
-            results["FP8_fused"] = (None, None, 1)
+            results["FP8_fused"] = (None, None, 1, None)
 
     if args.run_native_fp8 and not args.int_only:
         print("============= Native FP8 baseline (no mixlib/fuser) =============")
         try:
-            tps, vram = run_native_fp8_decode_benchmark(
+            tps, vram, kstats = run_native_fp8_decode_benchmark(
                 model_path=args.model_path,
                 quant_path=args.fp8_quant_path,
                 batch_size=args.batch_size,
                 seq_length=args.seq_length,
                 dataset_path=args.dataset_path,
             )
-            results["FP8_native"] = (tps, vram, 0)
+            results["FP8_native"] = (tps, vram, 0, kstats)
         except Exception as e:
             print(f"[compare] Native FP8 路径异常: {e}", file=sys.stderr)
-            results["FP8_native"] = (None, None, 1)
+            results["FP8_native"] = (None, None, 1, None)
 
     print("\n============= 汇总 =============")
     print(
@@ -610,14 +688,20 @@ def main() -> None:
         f"batch_size={args.batch_size} seq_length={args.seq_length} dataset={args.dataset_path}\n"
         f"INT: W{args.int_bit}A8 (--bit {args.int_bit}); FLOAT: MIXQ FP8 fused（见脚本顶部说明）"
     )
-    for name, (tps, vram, rc) in results.items():
+    for name, (tps, vram, rc, kstats) in results.items():
         tps_s = f"{tps:.2f}" if tps is not None else "N/A"
         vram_s = f"{vram:.2f}" if vram is not None else "N/A"
         print(f"  [{name}] decode_tok/s={tps_s}  peak_VRAM_GB={vram_s}  exit={rc}")
+        if kstats is not None:
+            print(
+                f"    kernel_contract: layers={kstats['layers']} "
+                f"main_calls={kstats['main_calls']} outlier_calls={kstats['outlier_calls']} "
+                f"fallback_calls={kstats['fallback_calls']}"
+            )
 
     if int_result_key in results and "FP8_fused" in results:
-        ti, vi, rci = results[int_result_key]
-        tf, vf, rcf = results["FP8_fused"]
+        ti, vi, rci, _ = results[int_result_key]
+        tf, vf, rcf, _ = results["FP8_fused"]
         if ti and tf and ti > 0 and rci == 0 and rcf == 0:
             print(f"  [比值] FP8/INT decode 吞吐 = {tf / ti:.4f}x")
         if vi is not None and vf is not None and rci == 0 and rcf == 0:

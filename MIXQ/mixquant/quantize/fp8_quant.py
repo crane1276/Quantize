@@ -61,15 +61,30 @@ def quantize_model_fp8(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    # INT-aligned protocol envelope; FP keeps FP8-native payload semantics.
     quant_cfg = {
         "version": "FP8",
+        "w_bit": 8,
         "format": "e4m3fn",
         "checkpoint_layout": "compact_fp8_main_v1",
+        "replaced_linears": int(replaced),
+        "runtime": {
+            "kernel": "mixlib_fp8",
+            "use_scaled_mm": bool(use_scaled_mm),
+        },
+        "layout": {
+            "main_weight_key": "weight_fp8_main",
+            "main_scale_key": "weight_scale",
+            "outlier_index_key": "fp_indices",
+            "outlier_weight_key": "fp_weight",
+            "fp_features": int(fp_features),
+        },
+        "calibration": {
+            "act_scales_path": str(act_scales_path) if act_scales_path is not None else "",
+        },
+        # Legacy compatibility fields (existing loaders/scripts rely on them).
         "act_scales_path": str(act_scales_path) if act_scales_path is not None else "",
         "fp_features": int(fp_features),
         "use_scaled_mm": bool(use_scaled_mm),
-        "replaced_linears": int(replaced),
-        # Align with from_quantized pipeline conventions.
-        "w_bit": 8,
     }
     return quant_cfg, fp_index_map
