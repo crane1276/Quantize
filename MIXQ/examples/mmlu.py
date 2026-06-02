@@ -308,6 +308,12 @@ def parse_args():
     parser.add_argument('--accuracy_threshold', type=float, default=0.3)
     parser.add_argument('--max_ite', type=int, default=10000000)
     parser.add_argument("--model_type", type=str, default=None)
+    parser.add_argument(
+        "--quant_path",
+        type=str,
+        default=None,
+        help="MixQ FP8 quant dir (quant_config_fp8.json + fp8_model.pt); required for mixq_w8a8_fp8",
+    )
     # parser.add_argument("--tokenizer_dir", type=str, default=None)
     parser = add_common_args(parser)
 
@@ -558,6 +564,7 @@ def main():
     model_path = args.hf_model_dir
     quant_file =  args.hf_model_dir
     safetensors = False
+    model = None
 
     
     if model_type == 'mix8' or model_type == 'mix4':
@@ -622,7 +629,62 @@ def main():
         )
         model.cuda()
 
-        
+    if model_type == 'mixq_w8a8_fp8':
+        if not args.quant_path:
+            raise ValueError("--quant_path required when --model_type mixq_w8a8_fp8")
+        os.environ.setdefault("BATCH_SIZE", "1")
+        os.environ.setdefault("WORLD_SIZE", "1")
+        from transformers import AutoModelForCausalLM
+        from mixquant.Cache import MixLibCache
+        from mixquant.models.fp8_llama_fuser import fuse_fp8_llama_model
+        from mixquant.modules.fp8_linear import FP8Linear
+        from mixquant.utils.module import get_named_linears, set_op_by_name
+
+        print(f" -- Loading MixQ W8A8 FP8 from {args.quant_path} ...")
+        model = AutoModelForCausalLM.from_pretrained(
+            args.hf_model_dir,
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+            device_map="cpu",
+            trust_remote_code=True,
+        )
+        model.eval()
+        with open(os.path.join(args.quant_path, "quant_config_fp8.json"), "r", encoding="utf-8") as f:
+            qcfg = json.load(f)
+        fp_index_map = qcfg.get("fp_index_map", {})
+        for idx, layer in enumerate(model.model.layers):
+            named = get_named_linears(layer)
+            for name, linear in named.items():
+                key = f"{idx}.{name}"
+                fp_idx_list = fp_index_map.get(key, [])
+                fp_idx = (
+                    torch.tensor(fp_idx_list, device=linear.weight.device, dtype=torch.long)
+                    if fp_idx_list
+                    else None
+                )
+                set_op_by_name(
+                    layer,
+                    name,
+                    FP8Linear.from_linear(linear, fp_indices=fp_idx, use_scaled_mm=True),
+                )
+        sd = torch.load(
+            os.path.join(args.quant_path, "fp8_model.pt"),
+            map_location="cpu",
+            weights_only=False,
+        )
+        for k in list(sd.keys()):
+            if k.endswith(".weight_main_cache"):
+                sd.pop(k, None)
+        model.load_state_dict(sd, strict=False)
+        del sd
+        model = model.to("cuda")
+        cache = MixLibCache(bit=8)
+        fuse_fp8_llama_model(model, cache=cache)
+        model.eval()
+
+    if model is None:
+        raise ValueError(f"Unknown or missing --model_type: {model_type!r}")
+
     if model_name == "qwen":
         model.generation_config = GenerationConfig.from_pretrained(
             args.hf_model_dir, trust_remote_code=True)

@@ -149,6 +149,7 @@ def run_fp8_fused_decode_benchmark(
     compile_layers: bool,
     compile_mode: str,
     warm_cache_rounds: int,
+    compact_weights: bool = True,
 ) -> tuple[float | None, float | None]:
     os.environ["BATCH_SIZE"] = str(batch_size)
     os.environ["WORLD_SIZE"] = "1"
@@ -199,7 +200,8 @@ def run_fp8_fused_decode_benchmark(
         streamlined_rmsnorm=not no_streamlined_rmsnorm and not ft_mixlib_norm,
         ft_mixlib_norm=ft_mixlib_norm,
     )
-    compact_fp8_main_weights(model)
+    if compact_weights:
+        compact_fp8_main_weights(model)
     if compile_layers:
         print(f" -- torch.compile layers (mode={compile_mode})...")
         apply_torch_compile_fp8_blocks(model, mode=compile_mode)

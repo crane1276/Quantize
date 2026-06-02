@@ -6,6 +6,7 @@ This is the stepping stone before FastTransformer/mixlib-style fused norm+GEMM.
 
 from __future__ import annotations
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -63,12 +64,18 @@ def apply_torch_compile_fp8_blocks(model: nn.Module, mode: str = "reduce-overhea
     torch.compile on each layer's MLP and QuantAttentionFused (best-effort).
     May fail with some flash-attn builds; failures are printed and skipped.
     """
+    compile_target = os.getenv("MIXQ_FP8_COMPILE_TARGET", "both").strip().lower()
+    compile_mlp = compile_target in ("both", "mlp")
+    compile_attn = compile_target in ("both", "self_attn", "attn")
+
     for i, layer in enumerate(model.model.layers):
-        try:
-            layer.mlp = torch.compile(layer.mlp, mode=mode, fullgraph=False)
-        except Exception as e:
-            print(f"[compile] skip mlp layer {i}: {e}")
-        try:
-            layer.self_attn = torch.compile(layer.self_attn, mode=mode, fullgraph=False)
-        except Exception as e:
-            print(f"[compile] skip self_attn layer {i}: {e}")
+        if compile_mlp:
+            try:
+                layer.mlp = torch.compile(layer.mlp, mode=mode, fullgraph=False)
+            except Exception as e:
+                print(f"[compile] skip mlp layer {i}: {e}")
+        if compile_attn:
+            try:
+                layer.self_attn = torch.compile(layer.self_attn, mode=mode, fullgraph=False)
+            except Exception as e:
+                print(f"[compile] skip self_attn layer {i}: {e}")

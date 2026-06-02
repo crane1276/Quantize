@@ -9,7 +9,7 @@ MIXQ 根目录入口：8-bit MIX 量化（W8A8 INT 路线产物）。
   python basic_quant_mix.py --model_path /data/Llama-2-7b-hf \\
     --quant_file ./output/quant8_llama --w_bit 8
 
-FP8 产物用 `basic_quant_fp8.py`（需 act_scales）。W4A8 float（int4+离群）产物用 `basic_quant_w4a8_float.py`。与 INT4 同口径对比 decode 用 `benchflops_w4a8_int_vs_fp8_compare.py`（INT 侧需 `--w_bit 4` 量化目录）。
+FP8 产物用 `basic_quant_fp8.py`（需 act_scales）。W4A8-FP4（MixQ 离群 + 主 FP4 + FP8 激活 + DeepGEMM）产物用 `basic_quant_w4a8_fp4.py`；`basic_quant_w4a8_float.py` 仅为兼容转发。与 INT4 同口径对比 decode 用 `benchflops_w4a8_int_vs_fp8_compare.py`（INT 侧需 `--w_bit 4` 量化目录）。
 仅对比 W4A8 INT 与 W8A8 INT 两条 mix 路线用 `benchflops_w4a8_vs_w8a8_int_compare.py`。
 """
 from __future__ import annotations

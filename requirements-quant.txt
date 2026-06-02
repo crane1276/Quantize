@@ -17,8 +17,10 @@ torchvision==0.19.0
 torchaudio==2.4.0
 
 # MIXQ / 评测常用（可按需增减）
-datasets==2.14.7
+# 注：若使用官方 lm_eval 评测（如 MMLU），datasets 会被 lm-eval 依赖提升到较新版本。
+datasets>=2.14.7
 transformers==4.45.1
+lm-eval>=0.4.11
 
 # 以下为可选：编译/安装难度大，仅在需要时再装
 # flash_attn==2.5.8

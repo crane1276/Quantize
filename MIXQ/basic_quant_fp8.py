@@ -12,7 +12,7 @@ MIXQ 根目录入口：FP8 量化（W8A8 float 路线产物，与 INT8 的 basic
 
 与 W4A8 INT 对比吞吐请用同目录 `benchflops_w4a8_int_vs_fp8_compare.py`（需先准备 w_bit=4 的 INT 量化目录与 FP8 目录）。
 
-W4A8 的「float」平行路线（MIX int4 主通道 + 离群 FP16，mixlib int4 前向）见 `basic_quant_w4a8_float.py`。
+W4A8-FP4（与 W8A8 相同 MixQ 离群；主通道 FP4 权 + FP8 激活 + DeepGEMM）见 `basic_quant_w4a8_fp4.py`；`basic_quant_w4a8_float.py` 仅为兼容转发。
 """
 from __future__ import annotations
 

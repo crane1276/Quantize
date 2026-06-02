@@ -13,7 +13,7 @@ def main():
     parser = argparse.ArgumentParser("FP8 quantization parallel entry")
     parser.add_argument("--model_path", type=str, required=True)
     parser.add_argument("--quant_file", type=str, required=True)
-    parser.add_argument("--act_scales", type=str, required=True)
+    parser.add_argument("--act_scales", type=str, default="", help="fp_features>0 时需要；fp_features=0 可省略")
     parser.add_argument("--fp_features", type=int, default=256)
     parser.add_argument("--include", type=str, default="")
     parser.add_argument("--exclude", type=str, default="")
@@ -33,7 +33,7 @@ def main():
     exclude = [x.strip() for x in args.exclude.split(",") if x.strip()]
     qcfg, fp_index_map = quantize_model_fp8(
         model,
-        act_scales_path=args.act_scales,
+        act_scales_path=args.act_scales or None,
         fp_features=args.fp_features,
         include_names=include,
         exclude_names=exclude,
